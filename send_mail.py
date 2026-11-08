@@ -301,17 +301,22 @@ def collect_rows(product: dict, history: dict) -> list:
         pending = bool(day_ok and day.get("pending") and left is not None)
 
         key = f"{product['key']}:{raw_id or name}"
-        # 签到前余额
-        prev_left, prev_date, prev_est = None, "", False
+        # 签到前余额，按可信度依次取：
+        #   pre     = 签到请求发出前真实读到的余额（签到脚本写进 balanceDay 的 pre）
+        #   derived = 没有真实读数时按「签到后 - 今日签到积分」倒推
+        #   history = 连积分都不知道才退回昨日快照（那个值是昨天签到后的，夹着昨天的消耗，只作兜底）
+        prev_left, prev_est, prev_src = None, False, "none"
         if day_ok and day.get("pre") is not None:
             prev_left, prev_est = to_num(day.get("pre")), bool(day.get("pre_est"))
-            prev_date = "签到前"
+            prev_src = "pre"
+        elif left is not None and fresh and credit is not None:
+            prev_left, prev_est = round(left - float(credit), 2), True
+            prev_src = "derived"
         elif left is not None:
             hit = prev_entry(history, key)
             if hit:
-                prev_date, prev_left = hit
-            elif fresh and credit is not None:
-                prev_left, prev_est = round(left - float(credit), 2), True
+                prev_left = hit[1]
+                prev_est, prev_src = True, "history"
 
         awarded = to_num(day.get("awarded")) if day_ok else None
         if not awarded:
@@ -332,8 +337,8 @@ def collect_rows(product: dict, history: dict) -> list:
             "pending": pending,
             "expected": expected,
             "prev_left": prev_left,
-            "prev_date": prev_date,
             "prev_est": prev_est,
+            "prev_src": prev_src,
             "delta": (left - prev_left) if (left is not None and prev_left is not None) else None,
         })
     rows.sort(key=lambda r: str(r["name"]).casefold())
@@ -358,6 +363,7 @@ def summarize(rows: list) -> dict:
         "delta": sum(r["delta"] for r in compared) if compared else None,
         "stale": [r["name"] for r in known if not r["fresh"]],
         "pending": [r["name"] for r in known if r["pending"]],
+        "derived": [r["name"] for r in known if r.get("prev_src") == "derived"],
     }
 
 
@@ -415,8 +421,12 @@ def render_text(groups: list, runs: dict) -> str:
     if s["stale"]:
         lines.append(f"余额未刷新：{'、'.join(s['stale'])}（沿用上次读数，未计入对比）")
     if any(r["prev_est"] for r in all_rows):
-        lines.append("注：带 ≈ 的签到前余额是按「签到后余额 - 今日签到积分」推算的")
-    lines.append("说明：签到前 = 本轮签到请求发出前的余额（即昨天结束时的余额）；"
+        lines.append("注：带 ≈ 的签到前余额是推算值——按「签到后余额 - 今日签到积分」倒推，"
+                     "没有积分信息时才退回昨日快照")
+    if s["derived"]:
+        lines.append(f"     本轮没读到签到前的真实余额（{len(s['derived'])} 个账号），"
+                     "下次签到起会在签到请求前先读一次")
+    lines.append("说明：签到前 = 签到请求发出前的余额（即昨天结束时的余额）；"
                  "签到后 = 签到完成后刷新到的余额")
     missing = [f"{r['type']} {r['name']}" for r in all_rows if not r["checked"]]
     if missing:
@@ -528,9 +538,14 @@ def render_html(groups: list, runs: dict) -> str:
                  f'余额未刷新：{esc("、".join(s["stale"]))}（沿用上次读数，未计入对比）</p>')
     if any(r["prev_est"] for r in all_rows):
         note += ('<p style="margin:4px 0 0;font-size:11px;line-height:17px;color:#9ca3af">'
-                 '带 ≈ 的签到前余额按「签到后余额 - 今日签到积分」推算</p>')
+                 '带 ≈ 的签到前余额是推算值——按「签到后余额 - 今日签到积分」倒推，'
+                 '没有积分信息时才退回昨日快照</p>')
+    if s["derived"]:
+        note += (f'<p style="margin:4px 0 0;font-size:11px;line-height:17px;color:#9ca3af">'
+                 f'本轮没读到签到前的真实余额（{len(s["derived"])} 个账号），'
+                 f'下次签到起会在签到请求前先读一次</p>')
     note += ('<p style="margin:4px 0 0;font-size:11px;line-height:17px;color:#9ca3af">'
-             '签到前 = 本轮签到请求发出前的余额（即昨天结束时的余额）；'
+             '签到前 = 签到请求发出前的余额（即昨天结束时的余额）；'
              '签到后 = 签到完成后刷新到的余额</p>')
     if runs:
         items = ""
