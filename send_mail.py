@@ -10,8 +10,8 @@
 余额来自两个签到脚本写进 accounts.json 的 balanceDay 快照：
   · pre  = 签到请求发出前读到的余额（即「昨天结束时的余额」，也就是签到前的余额）
   · post = 签到完成后刷新到的余额（服务端入账有延迟，脚本会重读几次再落盘）
-  · 没有 balanceDay（今天没跑签到 / 旧数据）时退回 balance 缓存 + balance_history.json，
-    拿不到签到前读数就用「签到后 - 今日签到积分」推算，前面加 ≈ 标记
+  · 没有 balanceDay（今天没跑签到 / 旧数据）时退回 balance 缓存 + 各产品目录下的
+    balance_history.json，拿不到签到前读数就用「签到后 - 今日签到积分」推算，前面加 ≈ 标记
 
 用法：
   python send_mail.py               # 签到（各自带随机延时）→ 发汇总邮件
@@ -42,8 +42,7 @@ LOG_TAG = "Mail"                             # 本脚本的日志前缀
 
 ENV_FILE = BASE_DIR / ".env"
 PREVIEW_FILE = BASE_DIR / "mail_preview.html"
-HISTORY_FILE = BASE_DIR / "balance_history.json"   # 每日余额快照，用于算「昨日余额」
-HISTORY_KEEP_DAYS = 60                             # 每个账号最多留 60 天快照
+HISTORY_KEEP_DAYS = 60                        # 每个账号最多留 60 天快照
 
 TODAY = datetime.now().strftime("%Y-%m-%d")
 
@@ -60,12 +59,14 @@ PRODUCTS = [
         "name": "WorkBuddy",
         "script": BASE_DIR / "workbuddy" / "checkin_workbuddy.py",
         "store": BASE_DIR / "workbuddy" / "accounts.json",
+        "history": BASE_DIR / "workbuddy" / "balance_history.json",   # 每日余额快照，算「昨日余额」用
     },
     {
         "key": "trae",
         "name": "Trae",
         "script": BASE_DIR / "trae" / "checkin_trae.py",
         "store": BASE_DIR / "trae" / "accounts.json",
+        "history": BASE_DIR / "trae" / "balance_history.json",
     },
 ]
 
@@ -144,21 +145,22 @@ def fmt_delta(value) -> str:
 
 
 # ---- 余额快照（昨日余额的来源） ----
+# 每个产品一份：workbuddy/balance_history.json、trae/balance_history.json，
+# 键是账号在该产品里的原始标识（uid / userId），不带产品前缀。
 
-def load_history() -> dict:
+def load_history(path: Path) -> dict:
     """读 {账号键: {日期: 剩余积分}}；文件不存在或损坏时按空历史处理"""
-    data = read_json(HISTORY_FILE)
-    entries = data.get("entries")
+    entries = read_json(path).get("entries")
     return entries if isinstance(entries, dict) else {}
 
 
-def save_history(entries: dict) -> None:
+def save_history(path: Path, entries: dict) -> None:
     try:
-        HISTORY_FILE.write_text(
+        path.write_text(
             json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2),
             encoding="utf-8")
     except Exception as e:
-        log(f"写入余额历史失败：{type(e).__name__}：{e}")
+        log(f"写入余额历史失败（{path.name}）：{type(e).__name__}：{e}")
 
 
 def prev_entry(entries: dict, key: str):
@@ -175,7 +177,7 @@ def prev_entry(entries: dict, key: str):
         return None
 
 
-def record_balances(entries: dict, rows: list) -> None:
+def record_balances(path: Path, entries: dict, rows: list) -> None:
     """把今天读到的余额写进快照（只记今天确实刷新过、且签到积分已入账的值）"""
     changed = False
     for row in rows:
@@ -197,8 +199,8 @@ def record_balances(entries: dict, rows: list) -> None:
                 series.pop(old, None)
         if not series:
             entries.pop(key)
-    if changed or not HISTORY_FILE.exists():
-        save_history(entries)
+    if changed or not path.exists():
+        save_history(path, entries)
 
 
 # ---- 邮件配置 ----
@@ -271,8 +273,8 @@ def collect_rows(product: dict, history: dict) -> list:
     余额取值优先级：
       · 签到后：balanceDay.post（今天签到过程中读到的，最贴近真实）
       · 签到前：balanceDay.pre（签到请求发出前读到的，就是「昨天结束时的余额」）
-      · 没有 balanceDay 时退回 balance 缓存（校验 updatedAt 是否今天）+ balance_history.json，
-        再拿不到签到前读数就用「签到后 - 今日签到积分」推算，标记为 ≈
+      · 没有 balanceDay 时退回 balance 缓存（校验 updatedAt 是否今天）+ 该产品目录下的
+        balance_history.json，再拿不到签到前读数就用「签到后 - 今日签到积分」推算，标记为 ≈
     """
     store = read_json(product["store"])
     rows = []
@@ -300,7 +302,7 @@ def collect_rows(product: dict, history: dict) -> list:
             left, fresh = to_num(bal.get("left")), balance_cache_today(bal)
         pending = bool(day_ok and day.get("pending") and left is not None)
 
-        key = f"{product['key']}:{raw_id or name}"
+        key = raw_id or name          # 与 history 文件里的键一致（该产品自己的账号标识）
         # 签到前余额，按可信度依次取：
         #   pre     = 签到请求发出前真实读到的余额（签到脚本写进 balanceDay 的 pre）
         #   derived = 没有真实读数时按「签到后 - 今日签到积分」倒推
@@ -659,16 +661,19 @@ def main() -> int:
         for product in targets:
             runs[product["name"]] = run_product(product, child_args)
 
-    history = load_history()
-    groups = [(p["name"], collect_rows(p, history)) for p in targets]
-    groups = [(name, rows) for name, rows in groups if rows]
+    groups = []
+    for product in targets:
+        # 各产品一份余额快照：先用它算「签到前」，再把今天的读数记进同一个文件
+        history = load_history(product["history"])
+        rows = collect_rows(product, history)
+        if rows:
+            groups.append((product["name"], rows))
+            record_balances(product["history"], history, rows)
     if not groups:
         log("没有读到任何账号数据：先确认 accounts.json 里有账号（workbuddy/trae 各跑一次 --list）")
         return 1
 
     all_rows = [r for _, rows in groups for r in rows]
-    # 先把今天的余额记进快照（对比在 collect_rows 里已经完成，这里只负责留底给下一次）
-    record_balances(history, all_rows)
 
     subject = build_subject(groups)
     text = render_text(groups, runs)

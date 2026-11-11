@@ -9,8 +9,13 @@
   新登录（或切换过）的账号会自动登记；开着 --watch 时切换账号可即时捕获
 - 命令行登录：--login 会起本地回调并打开浏览器完成登录，不依赖 Trae 客户端；
   优先复用客户端已注册的设备号 + 设备密钥，登录出来的账号和自己打开客户端登录一致
-- token 过期不硬撑：续期请求需要设备证明，服务端按设备绑定校验，
-  脚本不模拟；过期后重新 --login（或打开 Trae 客户端）即可
+- 滚动续期：每次运行前先用 refreshToken + 设备密钥签名（DeviceProof）静默换新 token，
+  不需要浏览器、不需要打开客户端。剩余不足 REFRESH_THRESHOLD_DAYS 天进入队列，
+  单次最多续 REFRESH_MAX_PER_RUN 个、临期（≤ REFRESH_URGENT_DAYS 天）的插队不占配额，
+  账号多也不会挤在同一天集中续期
+- 续期换来的 refreshToken 是新的（旧的当场作废），所以拿到就立刻落盘；
+  如果客户端正登录着这个账号，还会把新登录态回写进客户端（客户端在运行则留到下次运行再回写）
+- 续期凭证（180 天）也失效时只能重新 --login，脚本会明确报出来，不会静默失败
 - 请求头与官方客户端一致（x-device-id / x-machine-id）
 - 随机延时启动 1~15 分钟，避开整点高峰限流（9074）；账号之间再随机间隔几秒
 - 单次运行限时 25 分钟（计划任务里两个产品错开 30 分钟启动）：预算用完就不再开新账号、
@@ -25,6 +30,11 @@
 
 命令行参数：
   --login         命令行加账号：打开浏览器登录，成功后直接写入 accounts.json
+  --timeout <秒>  配合 --login：等待浏览器回调的时长，默认 300，最大 7200
+  --refresh       滚动续期：按计划给快到期的账号换新 token（不签到）
+  --refresh <账号> 强制续期指定账号（账号名或 userId）
+  --dry-run       配合 --refresh：只打印续期计划，不发请求
+  --no-renew      本次签到前不做自动续期（排查问题用）
   --forget <账号> 删除账号（按账号名或 userId），并加入忽略列表
   --no-delay      跳过随机延时，立即请求（手动验证 / 补签用）
   --status-only   只查签到状态，不发起领取（安全的只读验证）
@@ -50,7 +60,9 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 from Crypto.Cipher import AES
+from Crypto.Hash import SHA256
 from Crypto.PublicKey import ECC
+from Crypto.Signature import DSS
 from Crypto.Util.Padding import unpad
 
 # ---- 配置 ----
@@ -118,16 +130,16 @@ REQ_SOURCE_MAP = {
 }
 DEFAULT_REQ_SOURCE = 1
 
-# 重试计划：第 N 次请求发起前的随机等待区间（秒）
+# 重试计划：第 N 次请求发起前的随机等待区间（秒），None 表示立即请求
 # 每次请求均使用全新的随机设备号 + 机器码（一个账号一次签到一把"机器"）
 # 9074 = 服务端「当前参与用户太多」的限流响应，等待时间逐级放大
 RETRY_PLAN = (
-    ("real", None),         # 第 1 次：立即请求
-    ("real", (3, 8)),       # 第 2 次
-    ("real", (10, 20)),     # 第 3 次
-    ("random", (15, 30)),   # 第 4 次
-    ("random", (20, 40)),   # 第 5 次
-    ("random", (30, 60)),   # 第 6 次
+    None,                   # 第 1 次：立即请求
+    (3, 8),                 # 第 2 次
+    (10, 20),               # 第 3 次
+    (15, 30),               # 第 4 次
+    (20, 40),               # 第 5 次
+    (30, 60),               # 第 6 次
 )
 
 # 随机延时启动区间（秒）
@@ -143,6 +155,21 @@ ACCOUNT_GAP_RANGE = (5, 15)
 
 # --watch 的轮询间隔（秒）
 WATCH_INTERVAL = 5
+
+# ---- 滚动续期 ----
+# 访问 token 固定 14 天（签发即固定，不滑动），续期凭证 180 天。
+# 剩余不足 REFRESH_THRESHOLD_DAYS 天就进续期队列，每次运行最多续 REFRESH_MAX_PER_RUN 个，
+# 快到底的（≤ REFRESH_URGENT_DAYS 天）插队且不占配额 —— 这样账号再多也不会同一天一起续，
+# 又保证任何一个都不会真的过期。
+REFRESH_THRESHOLD_DAYS = 6
+REFRESH_URGENT_DAYS = 3
+REFRESH_MAX_PER_RUN = 2
+
+# 服务端判定「续期凭证已失效」的错误码（客户端 uN 列表同款）：只能重新登录
+REFRESH_INVALID_CODES = {"20101", "20125", "20126", "20315", "20324", "20401", "20403"}
+
+# 续期失败的冷却时间：网络抖动之类的失败别在同一轮里反复重试，也别每个账号都拖着
+RENEW_RETRY_COOLDOWN_MS = 6 * 3600 * 1000
 
 BASE_DIR = Path(__file__).parent
 LOG_FILE = BASE_DIR.parent / "checkin.log"   # 日志统一放仓库根目录（与 WorkBuddy 共用一份）
@@ -356,16 +383,28 @@ def balance_cell(rec: dict) -> str:
     return f"{fmt_credits(left)} / {fmt_credits(total)}"
 
 
+def auth_cell(rec: dict) -> str:
+    """登录态列：剩余天数，3 天内打 ⚠️，已过期打 ❌"""
+    if not (rec.get("expiresAt") or 0):
+        return "—"
+    d = days_left(rec)
+    if d < 0:
+        return "❌ 已过期"
+    if d <= REFRESH_URGENT_DAYS:
+        return f"⚠️ 剩 {d:.0f} 天"
+    return f"{d:.0f} 天"
+
+
 def render_accounts_md(store: dict) -> None:
-    """生成 accounts.md：账号 / userId / 今日签到 / 今日积分 / 剩余积分 + 合计"""
+    """生成 accounts.md：账号 / userId / 今日签到 / 今日积分 / 剩余积分 / 登录态 + 合计"""
     accounts = sorted(store.get("accounts", {}).values(), key=account_label)
     lines = [
         "# Trae 账号签到状态",
         "",
         f"最后更新：{datetime.now():%Y-%m-%d %H:%M}",
         "",
-        "| 账号 | userId | 今日签到 | 今日积分 | 积分余额（剩余/总额） |",
-        "| --- | --- | --- | --- | --- |",
+        "| 账号 | userId | 今日签到 | 今日积分 | 积分余额（剩余/总额） | 登录态 |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     total, done, left_sum, balance_known = 0, 0, 0.0, 0
     for rec in accounts:
@@ -379,12 +418,13 @@ def render_accounts_md(store: dict) -> None:
             left_sum += float(bal["left"])
             balance_known += 1
         lines.append(
-            "| {name} | `{uid}` | {checked} | {credit} | {balance} |".format(
+            "| {name} | `{uid}` | {checked} | {credit} | {balance} | {auth} |".format(
                 name=account_label(rec),
                 uid=rec.get("userId", ""),
                 checked="✅" if checked else "—",
                 credit=credit if credit is not None else "—",
                 balance=balance_cell(rec),
+                auth=auth_cell(rec),
             )
         )
     lines += [
@@ -392,8 +432,17 @@ def render_accounts_md(store: dict) -> None:
         f"今日已签到 **{done}/{len(accounts)}** 个账号，今日获得 **{fmt_credits(total)}** 积分。",
         f"账号积分余额合计 **{fmt_credits(left_sum)}**"
         f"（{balance_known}/{len(accounts)} 个账号读取成功）。",
-        "",
     ]
+    if accounts:
+        soon = min(accounts, key=days_left)
+        d = days_left(soon)
+        lines.append(
+            f"最近到期：**{account_label(soon)}**"
+            f"（{'已过期' if d < 0 else f'{d:.1f} 天后'}，{fmt_ts(soon.get('expiresAt'))}）。"
+            f"滚动续期规则：剩余不足 {REFRESH_THRESHOLD_DAYS} 天自动续，"
+            f"≤ {REFRESH_URGENT_DAYS} 天优先，单次最多 {REFRESH_MAX_PER_RUN} 个。"
+        )
+    lines.append("")
     tmp = ACCOUNTS_MD.parent / "accounts.md.tmp"
     tmp.write_text("\n".join(lines), encoding="utf-8")
     os.replace(tmp, ACCOUNTS_MD)
@@ -430,6 +479,11 @@ def merge_into_store(store: dict, entries: list) -> list:
             rec["lastStatus"] = old["lastStatus"]
         if old.get("refreshedAt") and old.get("token") == rec["token"]:
             rec["refreshedAt"] = old["refreshedAt"]
+        # token 没变就把续期失败状态带过来，否则「需要重新登录」的账号每天又会被重试一遍
+        if old.get("token") == rec["token"]:
+            for key in ("renewError", "renewFailedAt", "renewDead"):
+                if old.get(key):
+                    rec[key] = old[key]
         same = all(old.get(k) == rec[k] for k in
                    ("token", "refreshToken", "host", "expiresAt", "username"))
         if same:
@@ -588,6 +642,29 @@ def parse_callback(query: dict, default_verifier: str) -> tuple:
     return code, query.get("codeVerifier") or default_verifier
 
 
+def parse_login_timeout(argv: list) -> float:
+    """--timeout 秒：命令行登录等待浏览器回调的时长（默认 LOGIN_TIMEOUT）
+
+    5 分钟够快但不够稳，人离开屏幕就白等了；--timeout 3600 可以给足时间，
+    本地回调端口会一直挂着，直到登录完成或超时。
+    """
+    for i, arg in enumerate(argv):
+        if arg == "--timeout" and i + 1 < len(argv):
+            raw = argv[i + 1]
+        elif arg.startswith("--timeout="):
+            raw = arg.split("=", 1)[1]
+        else:
+            continue
+        try:
+            val = float(raw)
+        except ValueError:
+            continue
+        if 30 <= val <= 7200:
+            return val
+        log(f"[Trae] --timeout 取值 {raw} 超出范围（30~7200 秒），按默认 {int(LOGIN_TIMEOUT)} 秒处理")
+    return LOGIN_TIMEOUT
+
+
 def cmd_login(timeout: float = LOGIN_TIMEOUT) -> int:
     """命令行加账号：本地起回调 → 浏览器登录 → ExchangeToken → 写入 accounts.json"""
     code_verifier = b64url(secrets.token_bytes(48))
@@ -732,6 +809,238 @@ def cmd_login(timeout: float = LOGIN_TIMEOUT) -> int:
     if bal:
         log(f"[Trae] 当前积分余额 {fmt_credits(bal['left'])} / {fmt_credits(bal['total'])}")
     return 0
+
+
+# ---- 滚动续期（refreshToken + 设备签名）----
+
+_DEVICE_CTX = {}          # 续期用的设备身份，一次运行只解析一次
+
+
+def days_left(rec: dict) -> float:
+    """登录态还剩几天（负数=已过期；没有到期时间返回极大值，不参与抢修）"""
+    exp = rec.get("expiresAt") or 0
+    if not exp:
+        return 1e9
+    return (int(exp) - now_ms()) / 86400000.0
+
+
+def device_context() -> dict:
+    """续期用的设备身份：客户端已注册的设备号 + 密钥对（与 --login 同源）
+    服务端按设备校验签名，必须复用客户端注册过的那把钥匙，临时新生成的会被拒"""
+    if _DEVICE_CTX:
+        return _DEVICE_CTX
+    device_id, machine_id, private_pem, public_pem = client_device_credentials()
+    reused = bool(private_pem)
+    if not reused:
+        device_id, machine_id = random_device_id(), random_machine_id()
+        private_pem, public_pem = generate_keypair()
+    _DEVICE_CTX.update({
+        "device_id": device_id,
+        "machine_id": machine_id,
+        "private_pem": private_pem,
+        "public_pem": public_pem,
+        "reused": reused,
+        "info": build_device_info(public_pem, device_id, machine_id),
+    })
+    return _DEVICE_CTX
+
+
+def device_proof(private_pem: str, refresh_token: str) -> dict:
+    """签 DeviceProof，与客户端 FFe() 完全一致：
+    待签串 = 方法 \\n 路径 \\n ClientID \\n RefreshToken \\n 时间戳 \\n 随机串，
+    用 ECDSA-SHA256 签成 DER 再 base64"""
+    ts = int(time.time())
+    nonce = secrets.token_hex(16)
+    message = "\n".join(["POST", EXCHANGE_PATH, CLIENT_ID, refresh_token, str(ts), nonce])
+    signature = DSS.new(ECC.import_key(private_pem), "fips-186-3", encoding="binary").sign(
+        SHA256.new(message.encode("utf-8")))
+    return {"Signature": base64.b64encode(signature).decode(), "Timestamp": ts, "Nonce": nonce}
+
+
+def renew_account(rec: dict, ctx: dict = None) -> tuple:
+    """用续期凭证换一套新 token：成功就地更新 rec，返回 (True, 说明) / (False, 原因)"""
+    token = rec.get("token") or ""
+    refresh = (rec.get("refreshToken") or "").strip()
+    if not refresh:
+        return False, "没有续期凭证，只能重新登录"
+    ctx = ctx or device_context()
+    device = dict(ctx["info"])
+    device["DevicePublicKey"] = ctx["public_pem"]        # 必须与签名私钥配对
+    body = {
+        "ClientID": CLIENT_ID,
+        "ClientSecret": "",
+        "RefreshToken": refresh,
+        "DeviceInfo": device,
+        "DeviceProof": device_proof(ctx["private_pem"], refresh),
+        "IDEVersion": APP_VERSION,
+    }
+    host = str(rec.get("host") or "").strip().rstrip("/") or DEFAULT_HOST
+    try:
+        r = requests.post(host + EXCHANGE_PATH, json=body, timeout=30,
+                          headers={"Content-Type": "application/json",
+                                   "x-cloudide-token": token})
+    except Exception as exc:
+        return False, f"网络错误：{type(exc).__name__}: {exc}"
+    try:
+        data = r.json()
+    except ValueError:
+        return False, f"HTTP {r.status_code}：{r.text[:120]}"
+
+    res = data.get("Result") or {}
+    new_token = res.get("Token")
+    if not new_token:
+        err = (data.get("ResponseMetadata") or {}).get("Error") or {}
+        code = str(err.get("Code") or "")
+        reason = err.get("Message") or f"HTTP {r.status_code}"
+        if code in REFRESH_INVALID_CODES:
+            return False, f"续期凭证已失效（{code}）：{reason}，需要重新登录"
+        return False, f"续期失败（{code or r.status_code}）：{reason}"
+
+    expires_at = to_ms(res.get("TokenExpireAt")) or (
+        now_ms() + int(res.get("TokenExpireDuration") or 0) * 1000)
+    rec.update({
+        "token": new_token,
+        "refreshToken": res.get("RefreshToken") or refresh,
+        "expiresAt": expires_at,
+        "refreshExpiresAt": to_ms(res.get("RefreshExpireAt")) or rec.get("refreshExpiresAt") or 0,
+        "refreshedAt": now_ms(),
+        "updatedAt": now_ms(),
+    })
+    rec.pop("renewError", None)
+    rec.pop("renewFailedAt", None)
+    rec.pop("renewDead", None)
+    return True, f"新 token 到期 {fmt_ts(expires_at)}"
+
+
+def sync_client_auth(rec: dict) -> str:
+    """把续期后的登录态回写给正登录该账号的客户端
+    续期会让旧 refreshToken 作废，不回写的话客户端手里那份就成了废票。
+    客户端在运行时不碰它的文件（写了也会被覆盖），留到下次运行再补。"""
+    try:
+        import switch_account as sw           # 延迟导入：它本身依赖本模块
+    except Exception as exc:                  # 缺依赖 / 语法问题都不该影响签到
+        return f"跳过回写（{type(exc).__name__}: {exc}）"
+    if sw.trae_processes():
+        return "客户端正在运行，下次运行再回写"
+    for name, path, _app_dir in scan_targets():
+        if not path.exists():
+            continue
+        cur = sw.current_of(path)
+        if cur.get("userId") != str(rec.get("userId")):
+            continue
+        if (cur.get("expiresAt") or 0) >= (rec.get("expiresAt") or 0):
+            return f"{name} 已是最新"
+        storage = read_json(path)
+        auth = sw.build_auth(rec)
+        blob = sw.encode_like(storage.get(AUTH_KEY), auth)
+        if not sw.verify_blob(blob, rec["userId"]):
+            return "回写自校验失败，已跳过（客户端登录态未改动）"
+        storage[AUTH_KEY] = blob
+        storage[sw.USER_TAG_KEY] = sw.merged_usertag(path, str(rec["userId"]),
+                                                     auth["account"]["userTag"])
+        sw.write_json_atomic(path, storage)
+        return f"已回写 {name}"
+    return "客户端当前没登录这个账号，无需回写"
+
+
+def sync_clients(store: dict) -> None:
+    """把账号库里更新的登录态同步回客户端
+    续期只在 accounts.json 落了盘（当时客户端在运行、没回写）时，客户端手里那份会先过期、
+    再拿废掉的 refreshToken 去换新失败，然后被踢下线。每次运行顺手对齐一次就不会有这段空窗。"""
+    try:
+        import switch_account as sw
+    except Exception:
+        return
+    if sw.trae_processes():
+        return
+    accounts = {str(r.get("userId")): r for r in (store.get("accounts") or {}).values()}
+    for name, path in sw.clients():
+        cur = sw.current_of(path)
+        rec = accounts.get(str(cur.get("userId") or ""))
+        if not rec:
+            continue                       # 客户端没登录、或登录的是已删除的账号
+        if (rec.get("expiresAt") or 0) <= (cur.get("expiresAt") or 0) + 60000:
+            continue                       # 客户端手里那份不落后，不用动
+        log(f"[Trae] [{account_label(rec)}] 客户端登录态落后于账号库：{sync_client_auth(rec)}")
+
+
+def renew_plan(accounts: list, only=None, force: bool = False,
+               quota: int = REFRESH_MAX_PER_RUN, due_only: bool = True) -> tuple:
+    """排出这一轮该续的账号：临期的必续，其余按配额取最急的几个
+    返回 (待续 [(rec, 剩余天数)], 排队到下次 [(rec, 剩余天数)])"""
+    picked, waiting = [], []
+    for rec in sorted(accounts, key=days_left):
+        uid, name = str(rec.get("userId") or ""), account_label(rec)
+        if only and uid not in only and name not in only:
+            continue
+        d = days_left(rec)
+        if not force:
+            if rec.get("renewDead"):
+                continue                  # 已判定要重新登录，等人工处理，别每天占名额
+            failed_at = int(rec.get("renewFailedAt") or 0)
+            if failed_at and now_ms() - failed_at < RENEW_RETRY_COOLDOWN_MS:
+                continue                  # 刚失败过，冷却一会儿再试
+        if not force and due_only and d > REFRESH_THRESHOLD_DAYS:
+            continue
+        urgent = d <= REFRESH_URGENT_DAYS
+        if not force and not urgent and len(picked) >= quota:
+            waiting.append((rec, d))
+            continue
+        picked.append((rec, d))
+    return picked, waiting
+
+
+def renew_due(store: dict, only=None, force: bool = False, dry_run: bool = False,
+              due_only: bool = True) -> list:
+    """执行一轮滚动续期，返回成功续期的账号列表（rec 已更新并落盘）"""
+    accounts = list((store.get("accounts") or {}).values())
+    picked, waiting = renew_plan(accounts, only=only, force=force, due_only=due_only)
+    if not picked:
+        log(f"[Trae] 没有需要续期的账号（剩余都超过 {REFRESH_THRESHOLD_DAYS} 天）")
+        return []
+    ctx = device_context()
+    if not ctx["reused"]:
+        log("[Trae] 警告：没读到客户端设备密钥，本次续期大概率会被服务端拒绝")
+    log(f"[Trae] 本轮滚动续期 {len(picked)} 个账号"
+        + (f"，另有 {len(waiting)} 个排队到下次" if waiting else ""))
+    done = []
+    for rec, d in picked:
+        name = account_label(rec)
+        tail = "已过期" if d < 0 else f"剩余 {d:.1f} 天"
+        if dry_run:
+            log(f"[Trae] [dry-run] 将续期 {name}（{tail}）")
+            done.append(rec)
+            continue
+        ok, msg = renew_account(rec, ctx)
+        if ok:
+            save_store(store)          # 旧 refreshToken 已被消费，必须立刻落盘
+            log(f"[Trae] [{name}] 续期成功（{tail} → {msg}）")
+            log(f"[Trae] [{name}] 客户端登录态：{sync_client_auth(rec)}")
+            done.append(rec)
+        else:
+            rec["renewError"] = msg
+            rec["renewFailedAt"] = now_ms()
+            if "需要重新登录" in msg:
+                rec["renewDead"] = True       # 续期凭证已废，重试没意义
+            save_store(store)
+            log(f"[Trae] [{name}] 续期失败（{tail}）：{msg}")
+        render_accounts_md(store)
+    return done
+
+
+def cmd_refresh(argv: list) -> int:
+    """--refresh [账号]：手动触发滚动续期（带账号=强制续这个，不带=按计划续到期的）"""
+    i = argv.index("--refresh")
+    only = None
+    if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+        only = {argv[i + 1]}
+    dry_run = "--dry-run" in argv
+    store, _ = do_capture()
+    done = renew_due(store, only=only, force=bool(only) or "--force" in argv,
+                     dry_run=dry_run, due_only=not only)
+    if dry_run:
+        return 0
+    return 0 if done else 1
 
 
 # ---- 接口 ----
@@ -925,7 +1234,7 @@ def checkin_api(rec: dict, status_only: bool = False) -> tuple:
         return True, {"date": datetime.now().strftime("%Y-%m-%d"),
                       "checked_in": True, "credit": credit, "awarded": 0}
 
-    for attempt, (_source, wait) in enumerate(RETRY_PLAN, start=1):
+    for attempt, wait in enumerate(RETRY_PLAN, start=1):
         if wait:
             delay = random.uniform(*wait)
             # 重试等待可能很长，剩余预算不够就别硬等，直接收工留给补签
@@ -1002,11 +1311,18 @@ def print_overview(store: dict) -> None:
     if not accounts:
         log("  （空）")
     for rec in sorted(accounts.values(), key=account_label):
-        state = "已过期" if (rec.get("expiresAt") or 0) and rec["expiresAt"] < now_ms() else "可用"
+        d = days_left(rec)
+        if not (rec.get("expiresAt") or 0):
+            state = "到期时间未知"
+        elif d < 0:
+            state = f"已过期 {abs(d):.1f} 天"
+        else:
+            state = f"可用，剩余 {d:.1f} 天"
+        extra = f"  上次续期失败={rec['renewError']}" if rec.get("renewError") else ""
         log(f"  - {account_label(rec)}  userId={rec.get('userId')}  状态={state}  "
             f"token 到期={fmt_ts(rec.get('expiresAt'))}  "
             f"续期凭证到期={fmt_ts(rec.get('refreshExpiresAt'))}  "
-            f"区域={rec.get('region')}  来源={Path(rec.get('source', '')).stem or '—'}")
+            f"区域={rec.get('region')}  来源={Path(rec.get('source', '')).stem or '—'}{extra}")
 
 
 def watch(minutes: float) -> int:
@@ -1051,7 +1367,10 @@ def main() -> int:
     RUN_DEADLINE = time.time() + RUN_BUDGET_MINUTES * 60
 
     if "--login" in argv:
-        return cmd_login()
+        return cmd_login(parse_login_timeout(argv))
+
+    if "--refresh" in argv:
+        return cmd_refresh(argv)
 
     if "--forget" in argv:
         i = argv.index("--forget")
@@ -1089,6 +1408,12 @@ def main() -> int:
         log(f"[Trae] --capture 完成，当前已捕获 {len(store['accounts'])} 个账号")
         print_overview(store)
         return 0
+
+    # 先滚动续期再签到：快到期的账号在这一步换好新 token，签到就不会因为过期被跳过；
+    # 只读查询（--status-only）保持不写远端，不在这里动登录态
+    if not status_only and "--no-renew" not in argv:
+        sync_clients(store)      # 上次没来得及回写的客户端，先对齐
+        renew_due(store)
 
     accounts = sorted(store["accounts"].values(), key=account_label)
     if not accounts:

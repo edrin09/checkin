@@ -1,32 +1,27 @@
 @echo off
 rem Unified account switcher: pick the product first, then pick the account.
 rem
-rem   switch.bat                 pick WorkBuddy / Trae, then pick an account
-rem   switch.bat w               WorkBuddy (same behaviour as the old workbuddy\switch.bat)
-rem   switch.bat w --list        list accounts only
-rem   switch.bat w --verify      show which account the client really reads + token check
-rem   switch.bat w Edwin         switch by nickname / index / uid / uid prefix
-rem   switch.bat t               Trae (same behaviour as the old trae\switch.bat)
-rem   switch.bat t --list        list accounts and each client's current login
-rem   switch.bat t edrin --wait  wait for Trae to exit, then switch
+rem   main.bat                   pick WorkBuddy / Trae, then pick an account
+rem   main.bat w [args]          WorkBuddy: list / verify / switch by name, index or uid
+rem   main.bat w --list          list accounts only
+rem   main.bat w --verify        show which account the client really reads + token check
+rem   main.bat w Edwin           switch by nickname / index / uid / uid prefix
+rem   main.bat t [args]          Trae: same set of options, per client
+rem   main.bat t edrin --wait    wait for Trae to exit, then switch
 rem
 rem Product aliases: w / wb / workbuddy / codebuddy, and t / trae.
-rem
-rem For other programs: switch.bat w <account> --quiet
-rem After a successful switch the client that was just switched is started again
-rem (Trae / WorkBuddy desktop). Add --no-launch to skip it, or --launch to force
-rem it in a non-interactive call; set SWITCH_NO_LAUNCH=1 to disable it globally.
+rem After a successful switch the client just switched is started again: add
+rem --no-launch to skip it, --launch to force it, SWITCH_NO_LAUNCH=1 to disable globally.
 rem Exit codes: 0 ok / 1 error / 2 account not found / 3 token expired or verify failed /
 rem             4 write verify failed / 5 desktop app or Trae client is running
 rem
-rem No argument = menu path (what a double-click does): switch.py shows a Chinese
-rem product menu and loops, so after a switch you can switch another account.
-rem The account list loops on its own; press Enter there to go back to the menu,
-rem Enter again to quit. Scripted calls (switch.bat w <account>) exit right away.
+rem No argument = menu (what a double-click does): switch.py shows a Chinese product
+rem menu and loops, so after a switch you can switch another account. Press Enter there
+rem to quit. Scripted calls (main.bat w <account>) exit right away.
 rem
-rem Keep this file ASCII-only: cmd re-reads a .bat by byte offset, and non-ASCII
-rem text plus chcp makes it resume mid-line. All Chinese prompts live in switch.py
-rem and the per-product switch_account.py files instead.
+rem Keep this file ASCII-only: cmd re-reads a .bat by byte offset, and non-ASCII text
+rem plus chcp makes it resume mid-line. Chinese prompts live in switch.py and the
+rem per-product switch_account.py files instead.
 chcp 65001 >nul
 set PYTHONUTF8=1
 set "PY=C:\uv\py3.14.8\Scripts\python.exe"

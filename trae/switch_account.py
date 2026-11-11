@@ -19,19 +19,19 @@
 - 切号前会实时读一次每个账号的积分余额（只读接口），读不到才退回缓存值并标注时间
 - token 过期也能切过去（客户端启动时会用自己的设备证明去续期），但过期太久会要求重新登录
 
-用法（入口统一放在仓库根目录的 switch.bat，w = WorkBuddy，t = Trae）：
-  switch.bat t                       # 交互式：列出账号，敲序号切换
-  switch.bat                         # 先选产品（WorkBuddy / Trae）再选账号
-  switch.bat t --list                # 只看账号（含当前可用积分余额）/ 各客户端当前登录，不切换
-  switch.bat t --verify              # 校验每个客户端实际读到的账号 / token 是否有效
-  switch.bat t edrin                 # 按账号名切换（也支持 userId / userId 前缀 / 序号）
-  switch.bat t 1                     # 按列表序号切换
-  switch.bat t edrin --wait          # 等 Trae 退出（最多 120 秒）后自动切
-  switch.bat t edrin --no-launch     # 切成功也不启动 Trae
-  switch.bat t edrin --only "Trae CN"  # 只切某一个客户端
-  switch.bat t edrin --quiet         # 只出错才输出（给其它程序调用）
-  switch.bat t edrin --json          # 输出机器可读结果
-  switch.bat t edrin --dry-run       # 只演练，不写文件
+用法（入口统一放在仓库根目录的 main.bat，w = WorkBuddy，t = Trae）：
+  main.bat t                       # 交互式：列出账号，敲序号切换
+  main.bat                         # 先选产品（WorkBuddy / Trae）再选账号
+  main.bat t --list                # 只看账号（含当前可用积分余额）/ 各客户端当前登录，不切换
+  main.bat t --verify              # 校验每个客户端实际读到的账号 / token 是否有效
+  main.bat t edrin                 # 按账号名切换（也支持 userId / userId 前缀 / 序号）
+  main.bat t 1                     # 按列表序号切换
+  main.bat t edrin --wait          # 等 Trae 退出（最多 120 秒）后自动切
+  main.bat t edrin --no-launch     # 切成功也不启动 Trae
+  main.bat t edrin --only "Trae CN"  # 只切某一个客户端
+  main.bat t edrin --quiet         # 只出错才输出（给其它程序调用）
+  main.bat t edrin --json          # 输出机器可读结果
+  main.bat t edrin --dry-run       # 只演练，不写文件
 
 退出码：0 成功；1 一般错误；2 找不到账号；4 写入校验失败；5 Trae 正在运行
 """
@@ -264,15 +264,6 @@ def refresh_balances(accounts: list, live: bool = True) -> dict:
     return status
 
 
-def balance_suffix(bal: dict, live: bool) -> str:
-    """余额后面的小尾巴：实时读到的什么都不加，缓存的标出时间"""
-    if live:
-        return ""
-    if bal.get("left") is None:
-        return "（读取失败）"
-    return f"（缓存 {fmt_ts(bal.get('updatedAt')).split(' ')[-1]}）"
-
-
 def persist_balances(store: dict, status: dict) -> None:
     """把实时读到的余额落盘（accounts.json + accounts.md），写不动也不影响切号"""
     if not any(s.get("live") for s in status.values()):
@@ -287,10 +278,16 @@ def persist_balances(store: dict, status: dict) -> None:
 # ---- 客户端探测 ----
 
 def clients() -> list:
-    """本机存在登录态文件的客户端 [(名称, storage.json 路径)]"""
+    """本机存在登录态文件的客户端 [(名称, storage.json 路径)]
+    登录键不在了也算：客户端被登出时 storage.json 还在，能靠它把续期后的登录态写回去，
+    不然「客户端先登出、账号库里的凭证还有效」这种情况就没法恢复了"""
     out = []
     for name, path, _app_dir in ct.scan_targets():
-        if path.exists() and ct.AUTH_KEY in read_json(path):
+        if not path.exists():
+            continue
+        storage = read_json(path)
+        if ct.AUTH_KEY in storage or any(
+                k.startswith("iCubeAuthInfo://icube-dc:") for k in storage):
             out.append((name, path))
     return out
 
@@ -766,7 +763,7 @@ def print_list(as_json: bool) -> int:
               if not r["balance"]["live"] and r["balance"]["reason"]]
     if failed:
         print("余额读取失败：" + "；".join(f"{n}（{why}）" for n, why in failed))
-    print("\n切换：switch.bat t <序号|账号名>，或直接运行 switch.bat 交互选择")
+    print("\n切换：main.bat t <序号|账号名>，或直接运行 main.bat 交互选择")
     if trae_processes():
         print("注意：Trae 正在运行，切换前请先退出（或加 --wait）")
     return 0
@@ -827,7 +824,7 @@ def ask_account() -> str:
     """不带参数运行时：列账号 + 让用户敲序号/账号名"""
     print_list(as_json=False)
     if not (sys.stdin and sys.stdin.isatty()):
-        print("非交互环境，请直接带上账号：switch.bat t <序号|账号名|userId 前缀>")
+        print("非交互环境，请直接带上账号：main.bat t <序号|账号名|userId 前缀>")
         return ""
     try:
         sel = input("输入要切换的序号 / 账号名（直接回车返回上一层）：").strip()
@@ -837,26 +834,10 @@ def ask_account() -> str:
     return sel
 
 
-def hold_window(prompted: bool, code: int) -> None:
-    """交互式跑完后别让窗口一闪而过
-
-    switch.bat 走菜单时自己会停（并设 SWITCH_NO_PAUSE），这里只给「直接跑 python」
-    兜底；stdin 读不到（管道 / 已关闭）立刻返回，不会挂住调用方。"""
-    if not prompted or QUIET or os.environ.get("SWITCH_NO_PAUSE"):
-        return
-    hint = "按回车键退出..." if code == 0 else f"按回车键退出（退出码 {code}）..."
-    try:
-        input("\n" + hint)
-    except (EOFError, KeyboardInterrupt):
-        print()
-    except Exception:
-        pass
-
-
 def main() -> int:
     global QUIET, NO_BALANCE
 
-    parser = argparse.ArgumentParser(prog="switch.bat t",
+    parser = argparse.ArgumentParser(prog="main.bat t",
                                      description="切换 Trae 客户端当前登录的账号")
     parser.add_argument("account", nargs="?",
                         help="序号 / 账号名 / userId / userId 前缀（留空则交互选择）")

@@ -8,7 +8,7 @@
 # 运行产物
 /checkin.log
 /mail_preview.html
-/balance_history.json
+**/balance_history.json
 /.workbuddy
 __pycache__/
 *.py[cod]
