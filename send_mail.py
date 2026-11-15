@@ -7,6 +7,11 @@
 
 表格列：类型 | 账号 | 签到 | 签到前 | 签到后
 
+邮件最下面会附一段「未签到成功原因」：从 checkin.log 里挑出终态失败行（限流、
+登录态过期、接口失败、预算用完…），按原因归类后关联到未成功的账号。
+发信成功后会清空 checkin.log，所以邮件必须自包含，不再让用户去翻日志；
+--dry-run / --no-mail 不发信，也就不会清空日志。
+
 余额来自两个签到脚本写进 accounts.json 的 balanceDay 快照：
   · pre  = 签到请求发出前读到的余额（即「昨天结束时的余额」，也就是签到前的余额）
   · post = 签到完成后刷新到的余额（服务端入账有延迟，脚本会重读几次再落盘）
@@ -27,6 +32,7 @@
 import html
 import json
 import os
+import re
 import smtplib
 import ssl
 import subprocess
@@ -402,7 +408,179 @@ def build_subject(groups: list) -> str:
     return subject
 
 
-def render_text(groups: list, runs: dict) -> str:
+# ---- 未签到成功原因汇总 ----
+# 发信成功后 checkin.log 会被清空，所以「为什么没签到成功」必须在邮件里自包含：
+# 只挑日志里的「终态失败」行，按原因归类并关联到汇总表里未成功的账号。
+# 中间态（限流重试、续期告警、余额等待、账号间隔…）不进汇总，避免刷屏。
+
+LOG_LINE_RE = re.compile(r"^\[(?P<ts>[^\]]+)\]\s+\[(?P<tag>[^\]]+)\]\s+(?P<rest>.*)$")
+ACCOUNT_RE = re.compile(r"^\[(?P<who>[^\]]+)\]\s*(?P<msg>.*)$")
+
+# 这些是过程信息，不是失败结论
+FAIL_NOISE = (
+    "第 ", "后发起第", "命中限流 9074", "使用随机设备号", "后处理下一个账号",
+    "查询签到状态失败（继续尝试领取）", "签到失败，尝试续期登录态后重试",
+    "自动续期失败", "余额暂未入账", "重读后余额仍未到账", "查询积分余额失败",
+    "当前积分余额", "客户端登录态落后于账号库", "没有需要续期的账号",
+)
+
+# (匹配式, 归一化文案)：文案固定，同一原因的多个账号才能合并成一行
+FAIL_RULES = [
+    (r"已重试\s*\d+\s*次仍被限流\s*9074|仍被限流\s*9074",
+     "服务端限流（9074 当前参与用户太多），重试后仍未成功"),
+    (r"accessToken\s*已于.*过期|登录态已过期",
+     "登录态已过期，需要重新登录"),
+    (r"续期凭证已失效|需要重新登录",
+     "续期凭证已失效，需要重新登录"),
+    (r"\(API\)\s*签到失败|领取积分失败|签到请求失败",
+     "签到接口返回失败"),
+    (r"剩余时间不足以再重试",
+     "剩余时间不足，跳过重试（留给下午补签）"),
+    (r"已用满\s*\d+\s*分钟预算",
+     "运行预算用完，剩余账号本轮未跑到（留给下午补签）"),
+    (r"没有可用登录态|没有可用 token",
+     "本机账号没有可用登录态，未参与签到"),
+    (r"^ERROR|启动失败|超过\s*\d+\s*分钟仍未结束|找不到脚本",
+     "签到脚本执行异常"),
+]
+
+FAIL_UNKNOWN = "本轮日志里没有明确的失败记录（可能未跑到 / 计划任务未触发）"
+MAX_FAILURE_LINES = 8
+
+
+def read_log_text() -> str:
+    """读共用日志全文（必须在发信 / 清空之前取）"""
+    try:
+        return LOG_FILE.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def split_log_line(line: str):
+    """拆成 (日期, 产品标签, 账号名或 None, 消息)；不是标准日志行返回 None"""
+    m = LOG_LINE_RE.match(line.strip())
+    if not m:
+        return None
+    ts, tag, rest = m.group("ts"), m.group("tag"), m.group("rest")
+    who = None
+    am = ACCOUNT_RE.match(rest)
+    if am:
+        who, rest = am.group("who"), am.group("msg")
+    if who:
+        # 日志里的账号标签是「昵称 + uid/userId」，展示时去掉后面的标识
+        who = re.sub(r"\s+[0-9a-zA-Z]{6,}$", "", who).strip() or who
+    return ts[:10], tag, who, rest.strip()
+
+
+def collect_failures(log_text: str, all_rows: list, runs: dict) -> list:
+    """把「本轮没签到成功」的原因按类别聚合。
+
+    返回 [{"reason": 原因, "names": [账号…]}, ...]；names 为空表示全局性原因。
+    只认最近一个有签到记录的日期，避免发信前没清空时把前几天的内容混进来；
+    日志里找不到原因的未成功账号，用兜底文案补一条，不让邮件里出现「原因不明」。
+    """
+    pending = {(r["type"], str(r["name"])): f'{r["type"]} {r["name"]}'
+               for r in all_rows if not r["checked"]}
+    bad_run = any(str(i.get("code")) != "0" for i in (runs or {}).values())
+    if not pending and not bad_run:
+        return []                      # 全部签到成功，邮件底部不必出现这一块
+
+    parsed = []
+    for line in log_text.splitlines():
+        item = split_log_line(line)
+        if not item:
+            continue
+        date, tag, who, msg = item
+        if tag == LOG_TAG or not msg:       # 跳过 [Mail] 自产日志
+            continue
+        parsed.append((date, tag, who, msg))
+    dates = sorted({p[0] for p in parsed})
+    if dates:
+        parsed = [p for p in parsed if p[0] == dates[-1]]
+
+    grouped = {}                          # reason -> {"pos": 顺序, "names": []}
+    seen = set()                          # (账号, 原因) 去重
+    explained = set()                     # 已有明确原因的未成功账号
+
+    def add(reason: str, name: str, pos: int) -> None:
+        g = grouped.setdefault(reason, {"pos": pos, "names": []})
+        g["pos"] = min(g["pos"], pos)
+        if name and name not in g["names"]:
+            g["names"].append(name)
+
+    for _date, tag, who, msg in parsed:
+        if any(n in msg for n in FAIL_NOISE):
+            continue
+        hit = None
+        for i, (pat, reason) in enumerate(FAIL_RULES):
+            if re.search(pat, msg):
+                hit = (i, reason)
+                break
+        if not hit:
+            continue
+        pos, reason = hit
+        if not who:
+            add(reason, "", pos)           # 预算用完 / 无登录态 / 脚本异常等全局原因
+            continue
+        key = (tag, who)
+        display = pending.get(key)
+        if not display:                    # 账号名可能与 accounts.json 里的略有出入
+            for (ptype, pname), label in pending.items():
+                if ptype == tag and (pname == who or pname in who or who in pname):
+                    display, key = label, (ptype, pname)
+                    break
+        if not display or (key, reason) in seen:
+            continue                      # 该账号最终成功了，不作为「未成功原因」
+        seen.add((key, reason))
+        explained.add(key)
+        add(reason, display, pos)
+
+    missing = [label for key, label in pending.items() if key not in explained]
+    if missing:
+        g = grouped.setdefault(FAIL_UNKNOWN, {"pos": len(FAIL_RULES) + 1, "names": []})
+        g["names"].extend(x for x in missing if x not in g["names"])
+
+    for name, info in (runs or {}).items():
+        if str(info.get("code")) != "0":
+            add(f"{name} 脚本退出码 {info['code']}（异常，详见本轮执行）", "", len(FAIL_RULES))
+
+    items = [{"reason": reason, "names": g["names"]}
+             for reason, g in sorted(grouped.items(), key=lambda kv: (kv[1]["pos"], kv[0]))]
+    return items[:MAX_FAILURE_LINES]
+
+
+def failure_lines(failures: list) -> list:
+    """纯文本版底部区块；没有失败时返回空列表"""
+    if not failures:
+        return []
+    lines = ["", "未签到成功原因（本轮日志汇总）："]
+    for item in failures:
+        names = ("：" + "、".join(item["names"])) if item["names"] else ""
+        lines.append(f"  · {item['reason']}{names}")
+    return lines
+
+
+def failure_html(failures: list) -> str:
+    """HTML 版底部卡片；没有失败时不渲染"""
+    if not failures:
+        return ""
+    esc = html.escape
+    items = []
+    for item in failures:
+        reason = esc(item["reason"])
+        names = ""
+        if item["names"]:
+            names = '<span style="color:#475569">：' + esc("、".join(item["names"])) + "</span>"
+        items.append(f'<li style="margin:0 0 3px;line-height:18px">{reason}{names}</li>')
+    return (f'<div style="margin:14px 0 0;padding:10px 12px;background:#f8fafc;'
+            f'border:1px solid #e5e7eb;border-radius:6px">'
+            f'<div style="margin:0 0 6px;font-size:12px;font-weight:600;color:#334155">'
+            f'未签到成功原因（本轮日志汇总）</div>'
+            f'<ul style="margin:0;padding-left:18px;font-size:11px;line-height:18px;color:#64748b">'
+            f'{"".join(items)}</ul></div>')
+
+
+def render_text(groups: list, runs: dict, failures: list) -> str:
     """纯文本版（不支持 HTML 的客户端看这个）"""
     all_rows = [r for _, rows in groups for r in rows]
     lines = [
@@ -432,13 +610,14 @@ def render_text(groups: list, runs: dict) -> str:
                  "签到后 = 签到完成后刷新到的余额")
     missing = [f"{r['type']} {r['name']}" for r in all_rows if not r["checked"]]
     if missing:
-        lines += ["", f"未完成领取：{'、'.join(missing)}（登录失效或本轮没跑到，原因见 checkin.log）"]
+        lines += ["", f"未完成领取：{'、'.join(missing)}（原因见邮件末尾汇总）"]
     if runs:
         lines += ["", "本轮执行："]
         for name, info in runs.items():
             bad = str(info["code"]) != "0"
             lines.append(f"  {name} 退出码 {info['code']}，用时 {fmt_duration(info['seconds'])}"
-                         + ("  ← 异常，详见 checkin.log" if bad else ""))
+                         + ("  ← 异常，原因见邮件末尾汇总" if bad else ""))
+    lines += failure_lines(failures)      # 最下面：未签到成功的原因
     return "\n".join(lines) + "\n"
 
 
@@ -484,7 +663,7 @@ def balance_cells(row: dict) -> tuple:
     return prev_html, today_html
 
 
-def render_html(groups: list, runs: dict) -> str:
+def render_html(groups: list, runs: dict, failures: list) -> str:
     """HTML 版邮件：手机 / 电脑都能看。
 
     手机端的坑与对策：
@@ -522,7 +701,7 @@ def render_html(groups: list, runs: dict) -> str:
     if missing:
         note += (f'<p style="margin:12px 0 0;padding:9px 11px;background:#fef2f2;'
                  f'border-left:3px solid #dc2626;color:#991b1b;font-size:12px;line-height:19px">'
-                 f'未完成领取：{esc("、".join(missing))}（登录失效或本轮没跑到，原因见 checkin.log）</p>')
+                 f'未完成领取：{esc("、".join(missing))}（原因见邮件末尾汇总）</p>')
     if s["prev_known"]:
         d_val = s["delta"] or 0
         d_color = "#16a34a" if d_val > 0.005 else ("#dc2626" if d_val < -0.005 else "#6b7280")
@@ -557,11 +736,13 @@ def render_html(groups: list, runs: dict) -> str:
             items += (f'<span style="display:inline-block;margin-right:12px;color:{color}">'
                       f'{esc(name)} 退出码 <b>{esc(str(info["code"]))}</b>'
                       f'，用时 {fmt_duration(info["seconds"])}'
-                      + ("　← 异常，详见 checkin.log" if bad else "")
+                      + ("　← 异常，原因见邮件末尾汇总" if bad else "")
                       + "</span>")
         bad_any = any(str(i["code"]) != "0" for i in runs.values())
         note += (f'<p style="margin:10px 0 0;font-size:12px;line-height:19px;'
                  f'color:{"#b91c1c" if bad_any else "#8b95a5"}">本轮执行：{items}</p>')
+
+    note += failure_html(failures)        # 最下面：未签到成功的原因
 
     return f"""<div style="max-width:560px;margin:0 auto;padding:2px;font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;color:#1f2937">
 {MOBILE_STYLE}
@@ -630,6 +811,20 @@ def send_mail(subject: str, text: str, html_body: str) -> bool:
     return True
 
 
+def clear_log() -> None:
+    """发信成功后清空共用日志（只清文件，终端输出保留）
+
+    必须是 main() 里最后一次写日志的动作：清空之后再调 log() 会立刻写回一行，
+    看起来就像没清干净。失败只提示、不影响本轮已经发出去的邮件。
+    """
+    stamp = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [{LOG_TAG}]"
+    try:
+        LOG_FILE.write_text("", encoding="utf-8")
+        print(f"{stamp} 日志已清空：{LOG_FILE.name}（下次签到会重新写入）", flush=True)
+    except Exception as e:
+        print(f"{stamp} 清空日志失败：{type(e).__name__}：{e}", flush=True)
+
+
 # ---- 主流程 ----
 
 def main() -> int:
@@ -675,9 +870,13 @@ def main() -> int:
 
     all_rows = [r for _, rows in groups for r in rows]
 
+    # 发信后日志会被清空，失败原因必须在这之前从日志里取出来，直接写进邮件
+    log_text = read_log_text()
+    failures = collect_failures(log_text, all_rows, runs)
+
     subject = build_subject(groups)
-    text = render_text(groups, runs)
-    html_body = render_html(groups, runs)
+    text = render_text(groups, runs, failures)
+    html_body = render_html(groups, runs, failures)
 
     if dry_run:
         PREVIEW_FILE.write_text(html_body, encoding="utf-8")
@@ -698,6 +897,8 @@ def main() -> int:
     log(f"汇总：{s['done']}/{len(all_rows)} 个账号已领取，"
         f"今日积分 {fmt_num(s['credit'])}，余额合计 {fmt_num(s['left'])}"
         + (f"（签到前 {fmt_num(s['prev'])}，{fmt_delta(s['delta'])}）" if s["prev_known"] else ""))
+    # 最后一步：邮件已经发出，清空共用日志（--dry-run / --no-mail 走不到这里）
+    clear_log()
     # 邮件发出去就算完成；有账号没领到用非 0 退出码提醒（计划任务里能看出来）
     return 0 if s["done"] == len(all_rows) else 1
 
