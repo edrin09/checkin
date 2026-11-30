@@ -51,6 +51,7 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -70,7 +71,9 @@ STORE_FILE = BASE_DIR / "accounts.json"        # 多账号登录态仓库（与�
 PROFILE_FILE = BASE_DIR / "profiles.json"      # 账号资料快照（uin / 手机号等，切换时补全字段用）
 TARGET_NAME = "Tencent-Cloud.coding-copilot.info"      # 其它应用读的那份共享登录态
 DESKTOP_NAME = "workbuddy-desktop.info"        # WorkBuddy 桌面端自己的加密登录态
-APP_EXE_NAMES = ("WorkBuddy.exe", "WorkBuddyAI.exe")   # 桌面端国内版 / 国际版
+APP_EXE_NAMES = ("WorkBuddy.exe", "WorkBuddyAI.exe")   # 旧版单层安装 / 国际版
+APP_VERSIONED_EXE = "WorkBuddy-app.exe"        # 新版分层安装里真正的客户端
+APP_LAYOUT_SUBDIR = "versions"                  # <安装目录>\versions\<版本>\WorkBuddy-app.exe
 APP_EXE_ENV = "WORKBUDDY_APP_EXECUTABLE"       # 手动指定桌面端 exe 的环境变量
 NO_LAUNCH_ENV = "SWITCH_NO_LAUNCH"             # 设成 1 就彻底关掉「切完自动启动」
 KEY_FETCH_TIMEOUT = 15                         # 向桌面端要密钥的超时（秒）
@@ -352,30 +355,33 @@ def desktop_file():
     return path if path.is_file() else None
 
 
-def find_app_executable() -> str:
-    """找桌面端可执行文件：环境变量 → 常见安装目录 → 注册表（自定义安装目录）"""
+def _app_roots() -> list:
+    """可能的安装根目录：常规目录 → 注册表（自定义安装目录）"""
+    roots = []
+
+    def add(path):
+        path = Path(path)
+        if str(path) and path not in roots:
+            roots.append(path)
+
     env = os.environ.get(APP_EXE_ENV, "").strip()
-    if env and Path(env).is_file():
-        return env
+    if env:
+        add(Path(env).parent)                           # 显式指定时，它所在目录最优先
     local = os.environ.get("LOCALAPPDATA", "")
-    candidates = []
     if local:
-        candidates += [Path(local) / "Programs" / "WorkBuddy", Path(local) / "WorkBuddy"]
+        add(Path(local) / "Programs" / "WorkBuddy")
+        add(Path(local) / "WorkBuddy")
     for var in ("ProgramFiles", "ProgramFiles(x86)"):
         root = os.environ.get(var, "")
         if root:
-            candidates.append(Path(root) / "WorkBuddy")
-    for d in candidates:
-        for exe in APP_EXE_NAMES:
-            if (d / exe).is_file():
-                return str(d / exe)
+            add(Path(root) / "WorkBuddy")
     if os.name != "nt":
-        return ""
+        return roots
     import winreg
     hives = [(winreg.HKEY_CURRENT_USER, 0),
              (winreg.HKEY_LOCAL_MACHINE, 0),
              (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY)]
-    exe_lows = tuple(n.lower() for n in APP_EXE_NAMES)
+    known_lows = tuple(n.lower() for n in APP_EXE_NAMES + (APP_VERSIONED_EXE,))
     for hive, view in hives:
         try:
             root = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -392,7 +398,7 @@ def find_app_executable() -> str:
                 i += 1
                 try:
                     with winreg.OpenKey(root, sub) as item:
-                        for value_name in ("DisplayIcon", "InstallLocation"):
+                        for value_name in ("InstallLocation", "DisplayIcon"):
                             try:
                                 value = winreg.QueryValueEx(item, value_name)[0]
                             except OSError:
@@ -400,26 +406,101 @@ def find_app_executable() -> str:
                             value = value.split(",")[0].strip().strip('"').strip()
                             if not value:
                                 continue
-                            if value.lower().endswith(exe_lows) and Path(value).is_file():
-                                return value
-                            if value_name == "InstallLocation":
-                                for exe in APP_EXE_NAMES:
-                                    if (Path(value) / exe).is_file():
-                                        return str(Path(value) / exe)
+                            path = Path(value)
+                            if value_name == "DisplayIcon" or value.lower().endswith(known_lows):
+                                add(path.parent)
+                            elif (path / APP_LAYOUT_SUBDIR).is_dir():
+                                add(path)
                 except OSError:
                     continue
+    return roots
+
+
+def _version_key(path: Path) -> list:
+    """把 5.12.1 / 5.12.1.45011393 这类目录名换成可比较的数字序列"""
+    return [int(part) if part.isdigit() else 0 for part in re.split(r"[._-]", path.name)]
+
+
+def candidate_app_executables() -> list:
+    """按「最可能是真客户端」的顺序列出候选 exe
+
+    新版是分层安装：<安装目录>\\versions\\<版本>\\WorkBuddy-app.exe，安装目录下的
+    WorkBuddy.exe 只是激活 / 更新引导器——用 -e 跑它只会把参数转发给子进程并打印
+    激活日志，拿不到 at-rest 密钥。所以带版本号的客户端要排在前面，旧版单层安装兜底。
+    """
+    out = []
+
+    def add(path):
+        path = str(path)
+        if path and Path(path).is_file() and path not in out:
+            out.append(path)
+
+    for root in _app_roots():
+        vdir = root / APP_LAYOUT_SUBDIR
+        if vdir.is_dir():
+            for sub in sorted(vdir.iterdir(), key=_version_key, reverse=True):
+                add(sub / APP_VERSIONED_EXE)
+        for name in APP_EXE_NAMES:
+            add(root / name)
+    return out
+
+
+def find_app_executable() -> str:
+    """找桌面端可执行文件：环境变量 → 带版本号的客户端 → 旧版单层安装 → 注册表"""
+    candidates = candidate_app_executables()
+    return candidates[0] if candidates else ""
+
+
+def desktop_envelope_key_id():
+    """桌面端登录态里现有信封用的 keyId；读不到返回 None（用来校验密钥对不对）"""
+    path = desktop_file()
+    if path is None:
+        return None
+    data = read_json(path) or {}
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("$wbEncrypted") == 1 and isinstance(node.get("envelope"), str):
+                env = json.loads(base64.b64decode(node["envelope"]))
+                return str(env.get("keyId") or "")
+            for value in node.values():
+                found = walk(value)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = walk(value)
+                if found:
+                    return found
+        return ""
+
+    try:
+        return walk(data) or None
+    except Exception:
+        return None
+
+
+def _find_secret(payload: str) -> str:
+    """从 payload 里取 atRestSecretKey：顶层没有就往下翻（新版多包了一层）"""
+    try:
+        doc = json.loads(payload)
+    except Exception:
+        return ""
+    stack = [doc]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            value = node.get("atRestSecretKey")
+            if isinstance(value, str) and value:
+                return value
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
     return ""
 
 
-def get_atrest_key() -> tuple:
-    """向桌面端要字段密钥，返回 (key, keyId)；拿不到就抛 RuntimeError"""
-    if _atrest_cache:
-        return _atrest_cache["key"], _atrest_cache["keyId"]
-    if AES is None:
-        raise RuntimeError("缺少 pycryptodome（pip install pycryptodome）")
-    exe = find_app_executable()
-    if not exe:
-        raise RuntimeError(f"找不到 WorkBuddy 桌面端；装上它，或用环境变量 {APP_EXE_ENV} 指向它的 exe")
+def fetch_atrest_secret(exe: str) -> str:
+    """让指定 exe 以纯 Node 模式跑一段取密钥脚本，返回 atRestSecretKey"""
     env = dict(os.environ)
     env["ELECTRON_RUN_AS_NODE"] = "1"                   # 纯 Node 模式，不弹界面
     try:
@@ -427,20 +508,47 @@ def get_atrest_key() -> tuple:
                              timeout=KEY_FETCH_TIMEOUT, env=env,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as exc:
-        raise RuntimeError(f"无法从桌面端取密钥：{exc}")
+        raise RuntimeError(f"无法取密钥：{exc}")
     payload = run.stdout.decode("utf-8", "ignore").strip()
     if not payload:
-        raise RuntimeError(f"桌面端没有返回密钥（exit={run.returncode} "
+        raise RuntimeError(f"没有返回密钥（exit={run.returncode} "
                            f"{run.stderr.decode('utf-8', 'ignore').strip()[:120]}）")
-    try:
-        secret = json.loads(payload).get("atRestSecretKey")
-    except Exception:
-        secret = None
-    if not isinstance(secret, str) or not secret:
-        raise RuntimeError("密钥 payload 里没有 atRestSecretKey")
-    key = hashlib.sha256(secret.encode("utf-8")).digest()
-    _atrest_cache.update({"key": key, "keyId": hashlib.sha256(key).hexdigest()[:16]})
-    return key, _atrest_cache["keyId"]
+    secret = _find_secret(payload)
+    if not secret:
+        raise RuntimeError("返回内容里没有 atRestSecretKey")
+    return secret
+
+
+def get_atrest_key() -> tuple:
+    """向桌面端要字段密钥，返回 (key, keyId)；拿不到就抛 RuntimeError
+
+    同机可能同时存在多套 exe（分层安装的激活器 + 带版本号的客户端），只有真正的
+    客户端能给出正确密钥。按候选顺序逐个试，并用桌面端现有信封的 keyId 校验；
+    都不匹配才算「切不了桌面端」，而不是拿到第一个结果就直接用。
+    """
+    if _atrest_cache:
+        return _atrest_cache["key"], _atrest_cache["keyId"]
+    if AES is None:
+        raise RuntimeError("缺少 pycryptodome（pip install pycryptodome）")
+    candidates = candidate_app_executables()
+    if not candidates:
+        raise RuntimeError(f"找不到 WorkBuddy 桌面端；装上它，或用环境变量 {APP_EXE_ENV} 指向它的 exe")
+    want = desktop_envelope_key_id()
+    errors = []
+    for exe in candidates:
+        try:
+            secret = fetch_atrest_secret(exe)
+        except RuntimeError as exc:
+            errors.append(f"{Path(exe).name}：{exc}")
+            continue
+        key = hashlib.sha256(secret.encode("utf-8")).digest()
+        key_id = hashlib.sha256(key).hexdigest()[:16]
+        if want and key_id != want:
+            errors.append(f"{Path(exe).name}：密钥不匹配（{key_id} ≠ {want}）")
+            continue
+        _atrest_cache.update({"key": key, "keyId": key_id})
+        return key, key_id
+    raise RuntimeError("；".join(errors) or "拿不到桌面端字段密钥")
 
 
 def _field_aad(key_id: str, suite: int) -> bytes:
