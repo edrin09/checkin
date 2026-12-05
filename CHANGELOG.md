@@ -10,6 +10,35 @@
 
 （暂无）
 
+## [0.3.0] - 2026-12-05
+
+把"能装起来"这件事从 5 步手工压到 1 步，并补上视觉物料。功能逻辑未变。
+
+### 新增
+
+- `install.ps1` / `install.bat`：一键安装。找 Python（含 `py` 启动器兜底）、检查版本与依赖、
+  装 `requests` + `pycryptodome`（普通安装失败自动退回 `--user`）、从 `.env.example` 生成 `.env`、
+  可选 `-RegisterTasks` 注册 5 个计划任务。`-Check` 只检查、`-DryRun` 只打印，都不改文件；
+  不下载远程脚本、不上传任何数据、不读取账号文件内容
+- `assets/logo.svg`、`assets/social-preview.png`（1280×640）、`assets/make_social_preview.py`
+  （社交预览图的生成器，改文案重跑即可）
+
+### 变更
+
+- `README.md` 首屏加 logo；「快速开始」改为「装前自检表 → 一键安装 → 添加账号 → 手动试跑 → 注册定时」，
+  手动注册的 PowerShell 收进折叠块
+- 计划任务名统一为 `WorkBuddy每日签到` / `TraeCN每日签到` / `WorkBuddy每日补签` / `TraeCN每日补签` / `签到日报`，
+  与机器上现存的同名，重复执行 `-RegisterTasks` 是覆盖而不是新增
+- 计划任务加 `-StartWhenAvailable`：休眠错过的时间点在唤醒后补跑
+
+### 修正
+
+- 边界表补一条「关机期间不签到」——此前只在常见问题里提过，与首屏「不会再断签」的说法不一致
+- 旧版快速开始把 `pip install` 写在 `git clone` 之前，顺序颠倒（还没有仓库目录，且可能装到另一个解释器）
+- `install.ps1` 必须以 UTF-8 BOM 保存，否则 Windows PowerShell 5.1 会按 ANSI 解码中文成乱码；
+  这条约束写进了文件头注释与 `CONTRIBUTING.md`
+
+
 ## [0.2.0] - 2026-12-05
 
 面向"能被看懂、能被反馈"的整理，功能逻辑未变。

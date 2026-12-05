@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.svg" width="88" alt="checkin logo">
+
 # WorkBuddy & Trae 自动签到
 
 把每天两次签到，交给一台不上云的 Windows 机器。
@@ -29,10 +31,29 @@
 
 需要 Windows 10/11、Python 3.9+，以及已装好并登录过的客户端。
 
+**这台电脑每天要开着。** 计划任务在关机、休眠时不执行：休眠唤醒后会补跑错过的时点，关机期间不会。
+
+装之前先自检，四条都满足再往下：
+
+| 检查 | 怎么确认 |
+| :-- | :-- |
+| Windows 10/11 | `winver` 能打开 |
+| Python 3.9+ | `python --version` 有输出 |
+| 一个能发信的邮箱 | 用授权码，不是登录密码；不想收信可跳过 |
+| 这台电脑每天开着 | 台式机常开即可；笔记本要接受「合盖那天不签」 |
+
 ```powershell
-pip install requests pycryptodome
 git clone https://gitee.com/edrin/checkin.git    # 或上方 GitHub 地址
 cd checkin
+.\install.bat
+```
+
+`install.bat` 只做三件事：找 Python、装 `requests` + `pycryptodome`、从 `.env.example` 生成 `.env`。
+不下载远程脚本、不上传任何数据、不读账号文件。想先看它要干什么：
+
+```powershell
+.\install.bat -DryRun    # 只打印计划，不动文件
+.\install.bat -Check     # 只检查环境
 ```
 
 **1. 添加账号**
@@ -51,26 +72,43 @@ cd checkin
 .\trae\trae.bat --no-delay
 ```
 
-**3. 交给计划任务**（管理员 PowerShell）
+看到「退出码 0」就算装好了。这一步是后面所有自动化的前提——手动都跑不通，定时也跑不通。
+
+**3. 交给计划任务**
+
+```powershell
+.\install.ps1 -RegisterTasks
+```
+
+注册 5 个任务：10:00 / 10:30 签到，15:00 / 15:30 补签，16:10 发日报。
+两个产品错开 30 分钟，日志按时间段就能分清来源；启动自带 1~15 分钟随机延时；下午那一轮是补签，已领过的自动跳过。
+任务勾了「错过的时间点下次可用时补跑」，机器休眠错过的那一轮会在唤醒后补上。
+
+<details>
+<summary>不想跑脚本，手动注册（管理员 PowerShell）</summary>
 
 ```powershell
 $root = "D:\path\to\checkin"
 $pyw  = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
 if (-not $pyw) { $pyw = (Get-Command python.exe).Source }
 
-function New-CheckinTask($name, $time, $script) {
-    $action  = New-ScheduledTaskAction -Execute $pyw -Argument "`"$root\$script`""
+function New-CheckinTask($name, $time, $script, $extra) {
+    $action  = New-ScheduledTaskAction -Execute $pyw -Argument "`"$root\$script`" $extra" -WorkingDirectory $root
     $trigger = New-ScheduledTaskTrigger -Daily -At $time
-    Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Force
+    $set     = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Settings $set -Force
 }
 
-New-CheckinTask 'WorkBuddy签到' '10:00' 'workbuddy\checkin_workbuddy.py'
-New-CheckinTask 'Trae签到'      '10:30' 'trae\checkin_trae.py'
-New-CheckinTask 'WorkBuddy补签' '15:00' 'workbuddy\checkin_workbuddy.py'
-New-CheckinTask 'Trae补签'      '15:30' 'trae\checkin_trae.py'
+New-CheckinTask 'WorkBuddy每日签到' '10:00' 'workbuddy\checkin_workbuddy.py' ''
+New-CheckinTask 'TraeCN每日签到'    '10:30' 'trae\checkin_trae.py'           ''
+New-CheckinTask 'WorkBuddy每日补签' '15:00' 'workbuddy\checkin_workbuddy.py' ''
+New-CheckinTask 'TraeCN每日补签'    '15:30' 'trae\checkin_trae.py'           ''
+New-CheckinTask '签到日报'          '16:10' 'send_mail.py'                   '--mail-only'
 ```
 
-两个产品错开 30 分钟，日志按时间段就能分清来源；启动自带 1~15 分钟随机延时。下午那一轮是补签：已领过的会自动跳过。
+`-StartWhenAvailable` 是关键：没有它，休眠错过的时点不会补跑。
+
+</details>
 
 **4. 汇总邮件（可选）**
 
@@ -81,7 +119,7 @@ python send_mail.py --dry-run    # 预览到 mail_preview.html
 python send_mail.py --mail-only  # 立刻发一封
 ```
 
-想每天自动收信，在计划任务里追加一个动作：`pythonw.exe send_mail.py --mail-only`。
+`install.bat` 已经帮你生成过 `.env` 的话，直接改里面四项即可。想每天自动收信：`install.ps1 -RegisterTasks` 已包含 16:10 的发信任务；手动装的话在计划任务里追加一个动作 `pythonw.exe send_mail.py --mail-only`。
 
 ## 邮件长什么样
 
@@ -117,6 +155,7 @@ Trae | carol | ❌ | 3,200
 
 | 能做 | 不能做 |
 | --- | --- |
+| 电脑开着时每天自动签到；休眠唤醒后补跑错过的时点 | 关机期间不签到——关机或长期休眠的那几天不会补 |
 | 本机多账号签到，已领过的自动跳过 | 注册账号、批量建号、账号买卖、商业代签 |
 | 登录态自动续期：Trae 剩余 < 6 天、WorkBuddy 访问 token 剩余 < 7 天时自动换新 | 保证接口永久可用——跟着客户端走，客户端更新就可能失效 |
 | 签到前后余额对比，HTML + 纯文本两版邮件 | 云端托管 / 云函数代签：要你把 token 交给第三方 |
@@ -143,6 +182,12 @@ Trae | carol | ❌ | 3,200
 ## 文件结构
 
 ```
+install.bat                 一键安装（纯 ASCII）：找 Python / 装依赖 / 生成 .env
+install.ps1                 安装助手本体：环境检查 + 可选注册计划任务（UTF-8 BOM）
+assets\
+  logo.svg                  仓库标志，双色纯 SVG
+  social-preview.png        1280×640 社交预览图（GitHub 仓库设置上传用）
+  make_social_preview.py    上面那张图的生成器，改文案后重跑即可
 sa.bat                      统一入口（纯 ASCII）：带 w/t 参数直接转发，无参数转交 switch.py
 switch.py                   双击时的中文产品菜单（中文提示放 .py，避免 cmd 按字节重读 .bat）
 cred_common.py              登录态剩余天数与告警文案的唯一口径，被下面各脚本共用
@@ -208,6 +253,13 @@ trae\
 
 **接口变了？** 这类工具跟着客户端接口走，产品更新后可能需要调整，欢迎提 Issue——
 带上客户端版本号和报错原文，定位会快很多。
+
+**`install.bat` 说找不到 Python？** Python 装了但没进 PATH。重装时勾选「Add python.exe to PATH」，
+或者用参数指定：`.\install.ps1 -Python "C:\Python312\python.exe"`。
+
+**计划任务显示执行了，但没签到？** 先看 `Get-ScheduledTaskInfo -TaskName 'WorkBuddy每日签到'` 的
+`LastTaskResult`：`0` 是成功。非 0 时按退出码对症（`3` token 失效 → 重新登录；`5` 客户端正在运行 → 先关掉）。
+另外确认当时电脑是开着的——关机期间任务不会补跑。
 
 ## 维护与发布
 

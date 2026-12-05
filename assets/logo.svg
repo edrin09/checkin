@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="checkin">
+  <title>checkin</title>
+  <rect x="8" y="8" width="496" height="496" rx="108" fill="#0F172A"/>
+  <rect x="96" y="120" width="320" height="272" rx="28" fill="none" stroke="#E2E8F0" stroke-width="14"/>
+  <circle cx="136" cy="152" r="9" fill="#475569"/>
+  <circle cx="168" cy="152" r="9" fill="#475569"/>
+  <circle cx="200" cy="152" r="9" fill="#475569"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="152,236 184,262 152,288" stroke="#94A3B8" stroke-width="16"/>
+    <line x1="208" y1="262" x2="352" y2="262" stroke="#475569" stroke-width="14"/>
+    <polyline points="152,336 178,362 226,314" stroke="#22C55E" stroke-width="18"/>
+    <line x1="256" y1="338" x2="376" y2="338" stroke="#475569" stroke-width="14"/>
+  </g>
+</svg>
