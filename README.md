@@ -209,6 +209,28 @@ trae\
 **接口变了？** 这类工具跟着客户端接口走，产品更新后可能需要调整，欢迎提 Issue——
 带上客户端版本号和报错原文，定位会快很多。
 
+## 维护与发布
+
+本仓库双远程：`origin` 为 Gitee（主），`github` 为 GitHub（镜像）。文案口径、改文案顺序与
+对外数字的唯一来源见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [docs/README.md](docs/README.md)。
+
+维护者侧有四条固定事实，写在这里是为了不必每轮重复核对：
+
+1. **仓库元数据不能用 git 改**。description / topics / homepage 属于仓库设置，只能走网页或 REST API。
+   两个接口的差异是踩过的坑：GitHub 的 `PATCH /repos/{owner}/{repo}` **不更新 topics**，须单独
+   `PUT /repos/{owner}/{repo}/topics`；Gitee 的 `PATCH /v5/repos/{owner}/{repo}` **必须带 `name`**，
+   否则返回 400 `name is missing`。
+2. **不依赖 `gh` CLI**。元数据与推送统一走 REST 封装，令牌在运行时由本地环境注入，不入库、
+   不写进任何文档与示例。
+3. **GitHub 的 HTTPS 在部分网络下连不通**。表现为 `git push github` / `git fetch github` 报
+   `schannel: failed to receive handshake, SSL/TLS connection failed`。此时改用 REST 推送：
+   远端会新建提交，结果是「tree 相同、commit hash 分叉」，不是内容差异。
+4. **分叉后的对齐**。网络恢复后执行 `git fetch github && git reset --hard github/main`，
+   或先比 tree 再 `git push github main --force-with-lease`。动手前先比对 tree，能确认内容没有丢。
+
+因此**需要人工介入的只有两类**：仓库设置类字段（第 1 条）与网络恢复后的分叉对齐（第 4 条）。
+其余改动——改代码、改文档、提交、推送——都在本地一次做完，不需要额外确认。
+
 ## 免责声明
 
 仅供个人学习与效率实践。请遵守 WorkBuddy / Trae 的服务条款，不要用于账号买卖、商业代签等滥用场景，
