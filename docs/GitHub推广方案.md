@@ -209,7 +209,7 @@
 
 | 渠道 | 动作 | 频率 | 预期 |
 |---|---|---|---|
-| **GitHub 门面** | description 中英双语 + topics 12 个（`workbuddy` `trae` `checkin` `auto-checkin` `windows` `python` `scheduled-task` `automation` `cli` `local-first` `balance-report` `mit`）+ README 首屏重写 | 一次性 + 每季度校准 | 「被搜到」的主要来源 |
+| **GitHub 门面** | description 中英双语 + topics 15 个（`workbuddy` `trae` `checkin` `auto-checkin` `windows` `python` `scheduled-tasks` `automation` `cli` `local-first` `data-privacy` `balance-report` `email-report` `multi-account` `token-refresh`）+ README 首屏重写 | 一次性 + 每季度校准 | 「被搜到」的主要来源 |
 | **Gitee 同步** | origin 已是 Gitee，保持 `main` 一致；Gitee 侧 description/topics 同步 | 每次发版 | 国内可达性 |
 | **README 即落地页** | 痛点 → 三条事实 → 三步跑起来 → 边界 → 邮件样例 | 版本更新同步 | star 转化率 |
 | **HelloGitHub 自荐** | 按其 issue 模板提交，附一句定位 + 一张终端输出 | 一次，被拒可隔期再提 | 单次曝光最大来源 |
@@ -298,7 +298,7 @@
 | **P0-1** | README 首屏重写：一句话 + 三条事实 + 三步跑起来 + 能力边界表 + 凭据说明 | 所有渠道最终都落到这里；首屏不清楚，投多少渠道都是漏水的桶 | 现 README 首屏是功能罗列（5 条 bullet），无边界、无凭据说明；转化瓶颈就在这一屏 | 首屏 8 秒能回答"给谁/解决什么/凭什么信" |
 | **P0-2** | `.github/ISSUE_TEMPLATE/*` + `PULL_REQUEST_TEMPLATE.md` | 接口类项目缺"客户端版本"就无法定位；无模板会把有效 issue 变成来回追问 | 仓库内**无 `.github/` 目录**；README 已写"接口变了欢迎提 Issue"，但没有承接渠道 | 新建 issue 自动带版本/产品/报错字段 |
 | **P0-3** | `CHANGELOG.md` + 版本号策略 | 用户判断"该不该更新"的唯一依据；也是"项目还活着"的信号 | 9 次提交无 tag、无版本号；最近一次提交还在修 `main.bat` 陈旧引用 | 按现有提交回溯出 v0.x 记录 |
-| **P1-1** | GitHub description + topics 校准 | 站内搜索的主要入口，零成本 | 当前环境无 `gh` 与 token，**只能手动操作**（见 §12 待办） | 12 个 topics 到位 |
+| **P1-1** | GitHub description + topics 校准 | 站内搜索的主要入口，零成本 | 已执行：经 `D:\wwwroot\push-tools` 的令牌走 REST 接口更新（description + 15 个 topics，见 §12.7） | 15 个 topics 已生效 |
 | **P1-2** | 明文凭据的可选加密（Windows DPAPI）或显式风险提示 | 本地工具最容易被质疑的一点 | `accounts.json` 明文；`.gitignore` 已覆盖，但无任何提示 | README 有明确说明（本轮先做说明） |
 | **P1-3** | 终端录屏 GIF | 有画面能提升转化 | 无 GUI，画面为滚动日志；文本块已能替代 | GIF ≤ 15 秒，放 README 快速开始后 |
 | **P2-1** | CI：Python 3.9/3.11/3.13 语法检查 + ruff | 防止"在我机器上能跑" | 无测试、无 lint；但改动频率低 | CI 绿 |
@@ -381,7 +381,7 @@
 
 | 项 | 状态 | 原因 |
 |---|---|---|
-| P1-1 GitHub description / topics 校准 | **未执行，需手动** | 当前环境无 `gh` CLI、无 GitHub token，无法改仓库元数据。建议手动设置 description（"Windows 本地签到与余额日报 …"）与 12 个 topics，内容见 §6 第一梯队 |
+| P1-1 GitHub description / topics 校准 | **已执行（12-05 追加）** | 经 `D:\wwwroot\push-tools` 的令牌走 REST 接口完成，无需 `gh` CLI。详见 §12.7 |
 | P1-3 终端录屏 GIF | 未执行 | 无 GUI，画面为滚动日志；本轮用可复制的文本块替代，先观察转化再决定是否补录 |
 | P2-1 CI | 未执行 | 本轮不改代码，CI 无对象可验；且无测试框架，先跑 ruff 更划算，留作下一版 |
 | 渠道投放（linux.do / V2EX / 掘金 / HelloGitHub） | 未执行 | 需账号与人工节奏，按 §7 从 W2 开始；本轮先把落点（README/模板）准备好，避免"投了流量但接不住" |
@@ -401,6 +401,41 @@
 | 提交 | `460d985 docs: 新增 GitHub 推广方案并重构仓库门面` |
 | Gitee | `9803bbf..460d985  main -> main`（origin） |
 | GitHub | `6a124c5..460d985  main -> main`（此前落后 4 个提交，本次一并同步） |
+
+### 12.7 远程元数据同步（P1-1，12-05 追加）
+
+工具：`D:\wwwroot\push-tools`（令牌自动发现 + REST 封装，见其 `REFERENCE.md` §4、§7）。未使用 `gh` CLI，未改动业务代码。
+
+**GitHub `edrin09/checkin`**
+
+| 字段 | 变更前 | 变更后 |
+|---|---|---|
+| description | 功能罗列式（"多账号自动签到：自动续期、余额同步、邮件汇总、一键切号"） | 先讲场景与边界，再列能力（见下） |
+| topics | 10 个 | **15 个**：新增 `auto-checkin`、`cli`、`local-first`、`data-privacy`、`balance-report` |
+| homepage | `https://edrin09.github.io/edrin/` | 未改动（见下"待定"） |
+
+新的 description（192 字符）：
+
+> Windows 本地签到与余额日报：WorkBuddy / Trae 多账号一次跑完，登录态自动续期，凭据与账号数据不出本机 | Multi-account daily check-in for WorkBuddy & Trae on Windows — local-only credentials, auto token refresh, email balance report
+
+**Gitee `edrin/checkin`**
+
+| 字段 | 变更后 |
+|---|---|
+| description | Windows 本地签到与余额日报：WorkBuddy / Trae 多账号一次跑完，登录态自动续期，账号数据不出本机 |
+
+> Gitee 的 `PATCH /repos/{owner}/{repo}` 要求同时带 `name`，否则返回 `400 name is missing`；成功返回 200。Gitee 不支持 topics，故只同步 description。
+
+**技术说明**：GitHub 的 `PATCH /repos/{owner}/{repo}` 不会更新 topics，必须单独调 `PUT /repos/{owner}/{repo}/topics`（传 `{"names": [...]}`）。第一次只发 PATCH 时 topics 保持原样，需补一次 PUT 才生效。
+
+**待定项**：`homepage` 目前指向鹏云智码官网（`edrin09.github.io/edrin/`），与签到工具无关。两种处理，择一：
+
+1. 在该站 `content.json` 的 `works` 里加一张本项目的作品卡，homepage 保持不变——**推荐**，成本约 1 小时，但需要一张封面图（与 logo 一并产出）；
+2. 暂时清空 homepage，等有页面再填。
+
+暂不新建独立站点：本项目无 GUI、无二进制安装包，页面没有可展示的主体，详见 §11 第 10 条。
+
+---
 
 
 
