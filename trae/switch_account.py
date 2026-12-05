@@ -19,19 +19,19 @@
 - 切号前会实时读一次每个账号的积分余额（只读接口），读不到才退回缓存值并标注时间
 - token 过期也能切过去（客户端启动时会用自己的设备证明去续期），但过期太久会要求重新登录
 
-用法（入口统一放在仓库根目录的 main.bat，w = WorkBuddy，t = Trae）：
-  main.bat t                       # 交互式：列出账号，敲序号切换
-  main.bat                         # 先选产品（WorkBuddy / Trae）再选账号
-  main.bat t --list                # 只看账号（含当前可用积分余额）/ 各客户端当前登录，不切换
-  main.bat t --verify              # 校验每个客户端实际读到的账号 / token 是否有效
-  main.bat t edrin                 # 按账号名切换（也支持 userId / userId 前缀 / 序号）
-  main.bat t 1                     # 按列表序号切换
-  main.bat t edrin --wait          # 等 Trae 退出（最多 120 秒）后自动切
-  main.bat t edrin --no-launch     # 切成功也不启动 Trae
-  main.bat t edrin --only "Trae CN"  # 只切某一个客户端
-  main.bat t edrin --quiet         # 只出错才输出（给其它程序调用）
-  main.bat t edrin --json          # 输出机器可读结果
-  main.bat t edrin --dry-run       # 只演练，不写文件
+用法（入口统一放在仓库根目录的 sa.bat，w = WorkBuddy，t = Trae）：
+  sa.bat t                       # 交互式：列出账号，敲序号切换
+  sa.bat                         # 先选产品（WorkBuddy / Trae）再选账号
+  sa.bat t --list                # 只看账号（含当前可用积分余额）/ 各客户端当前登录，不切换
+  sa.bat t --verify              # 校验每个客户端实际读到的账号 / token 是否有效
+  sa.bat t edrin                 # 按账号名切换（也支持 userId / userId 前缀 / 序号）
+  sa.bat t 1                     # 按列表序号切换
+  sa.bat t edrin --wait          # 等 Trae 退出（最多 120 秒）后自动切
+  sa.bat t edrin --no-launch     # 切成功也不启动 Trae
+  sa.bat t edrin --only "Trae CN"  # 只切某一个客户端
+  sa.bat t edrin --quiet         # 只出错才输出（给其它程序调用）
+  sa.bat t edrin --json          # 输出机器可读结果
+  sa.bat t edrin --dry-run       # 只演练，不写文件
 
 退出码：0 成功；1 一般错误；2 找不到账号；4 写入校验失败；5 Trae 正在运行
 """
@@ -831,7 +831,7 @@ def print_list(as_json: bool) -> int:
               if not r["balance"]["live"] and r["balance"]["reason"]]
     if failed:
         print("余额读取失败：" + "；".join(f"{n}（{why}）" for n, why in failed))
-    print("\n切换：main.bat t <序号|账号名>，或直接运行 main.bat 交互选择")
+    print("\n切换：sa.bat t <序号|账号名>，或直接运行 sa.bat 交互选择")
     if trae_processes():
         print("注意：Trae 正在运行，切换前请先退出（或加 --wait）")
     return 0
@@ -892,7 +892,7 @@ def ask_account() -> str:
     """不带参数运行时：列账号 + 让用户敲序号/账号名"""
     print_list(as_json=False)
     if not (sys.stdin and sys.stdin.isatty()):
-        print("非交互环境，请直接带上账号：main.bat t <序号|账号名|userId 前缀>")
+        print("非交互环境，请直接带上账号：sa.bat t <序号|账号名|userId 前缀>")
         return ""
     try:
         sel = input("输入要切换的序号 / 账号名（直接回车返回上一层）：").strip()
@@ -905,7 +905,7 @@ def ask_account() -> str:
 def main() -> int:
     global QUIET, NO_BALANCE
 
-    parser = argparse.ArgumentParser(prog="main.bat t",
+    parser = argparse.ArgumentParser(prog="sa.bat t",
                                      description="切换 Trae 客户端当前登录的账号")
     parser.add_argument("account", nargs="?",
                         help="序号 / 账号名 / userId / userId 前缀（留空则交互选择）")

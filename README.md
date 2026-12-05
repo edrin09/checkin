@@ -95,8 +95,9 @@ python send_mail.py --mail-only  # 立刻发一封
 - **取整**：整天向下取整（172.9 天显示 172 天），不足 1 天按小时显示。
 - **阈值**：Trae 6 天、WorkBuddy 7 天，与各自的自动续期窗口对齐，见 `cred_common.PRODUCTS`。
 
-改了这块逻辑后跑一遍 `tests\test_cred_days.py`（用计划任务同款解释器），它会把
-切换列 / 文档列 / 文档提醒 / 邮件提醒在十种场景下逐条比对，并检查阈值没有从脚本里漂走。
+改了这块逻辑要手工核对四处是否仍然一致：切号脚本的「剩余」列、`accounts.md` 的
+「登录态 / 登录剩余」列、邮件底部的「登录态」行、以及 `cred_common.PRODUCTS` 里的阈值
+（Trae 6 天、WorkBuddy 7 天）。
 
 ## 常用命令
 
@@ -106,14 +107,35 @@ python send_mail.py --mail-only  # 立刻发一封
 | Trae 签到 | `.\trae\trae.bat` |
 | Trae 续期 / 看续期计划 | `.\trae\trae.bat --refresh` / `--refresh --dry-run` |
 | 签到 + 发邮件 | `python send_mail.py` |
-| 切号菜单 | `.\main.bat` |
-| 看账号与余额 | `.\main.bat w --list` / `.\main.bat t --list` |
-| 直接切某个账号 | `.\main.bat w <账号名>` / `.\main.bat t <账号名>` |
-| 校验切号结果 | `.\main.bat w --verify` / `.\main.bat t --verify` |
+| 切号菜单（双击也走这里） | `.\sa.bat` |
+| 看账号与余额 | `.\sa.bat w --list` / `.\sa.bat t --list` |
+| 直接切某个账号 | `.\sa.bat w <账号名>` / `.\sa.bat t <账号名>` |
+| 校验切号结果 | `.\sa.bat w --verify` / `.\sa.bat t --verify` |
 
 切号支持 `--wait`（等客户端退出）、`--no-launch`（只切不启动）、`--dry-run`（只演练）、
 `--json`（机器可读）、`--quiet`（只报错）。退出码：`0` 成功、`1` 一般错误、`2` 找不到账号、
 `3` token 失效、`4` 写入校验失败、`5` 客户端正在运行。
+
+## 文件结构
+
+```
+sa.bat                      统一入口（纯 ASCII）：带 w/t 参数直接转发，无参数转交 switch.py
+switch.py                   双击时的中文产品菜单（中文提示放 .py，避免 cmd 按字节重读 .bat）
+cred_common.py              登录态剩余天数与告警文案的唯一口径，被下面各脚本共用
+send_mail.py                汇总邮件
+workbuddy\
+  workbuddy.bat             签到 / 收号 / 续期入口
+  checkin_workbuddy.py      签到主逻辑
+  switch_account.py         切号逻辑（w）
+trae\
+  trae.bat                  签到 / 登录 / 续期入口
+  checkin_trae.py           签到主逻辑
+  switch_account.py         切号逻辑（t）
+```
+
+`sa.bat` 必须保持纯 ASCII：cmd 在 `chcp 65001` 下按字节偏移重读 `.bat`，混入中文会让它
+从半行处接着执行。因此中文菜单与提示统一放在 `switch.py` 和两个 `switch_account.py` 里，
+`sa.bat` 只负责选路和转发。
 
 ## 配置
 

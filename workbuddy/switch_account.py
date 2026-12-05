@@ -24,20 +24,20 @@ AES-256-GCM 信封，密钥不落盘。脚本会向本机装的 WorkBuddy 客户
 - 顺手把 accounts.json 里没有的资料（uin / 手机号等）从当前登录态文件快照到 profiles.json
 - 原文件里的其它字段保持不动，只替换 account / auth / accounts 三块
 
-用法（入口统一放在仓库根目录的 main.bat，w = WorkBuddy，t = Trae）：
-  main.bat w                           # 交互式：列出账号，敲序号切换
-  main.bat                             # 先选产品（WorkBuddy / Trae）再选账号
-  main.bat w --list                    # 只看账号列表（含当前可用积分余额），不切换
-  main.bat w --verify                  # 校验客户端实际读到的账号 / token 是否有效
-  main.bat w Edwin                     # 按账号名切换（也支持 uid / uid 前缀 / 序号）
-  main.bat w 1                         # 按列表序号切换
-  main.bat w 1c3d9f4e                  # 按 uid 前缀切换
-  main.bat w Edwin --refresh           # 强制先续期再切换
-  main.bat w Edwin --wait              # 等 WorkBuddy 桌面端退出后再切（默认 120 秒）
-  main.bat w Edwin --no-launch         # 切成功也不启动桌面端
-  main.bat w Edwin --quiet             # 只出错才输出（给其它程序调用）
-  main.bat w Edwin --json              # 输出机器可读结果
-  main.bat w Edwin --dry-run           # 只演练，不写文件
+用法（入口统一放在仓库根目录的 sa.bat，w = WorkBuddy，t = Trae）：
+  sa.bat w                           # 交互式：列出账号，敲序号切换
+  sa.bat                             # 先选产品（WorkBuddy / Trae）再选账号
+  sa.bat w --list                    # 只看账号列表（含当前可用积分余额），不切换
+  sa.bat w --verify                  # 校验客户端实际读到的账号 / token 是否有效
+  sa.bat w Edwin                     # 按账号名切换（也支持 uid / uid 前缀 / 序号）
+  sa.bat w 1                         # 按列表序号切换
+  sa.bat w 1c3d9f4e                  # 按 uid 前缀切换
+  sa.bat w Edwin --refresh           # 强制先续期再切换
+  sa.bat w Edwin --wait              # 等 WorkBuddy 桌面端退出后再切（默认 120 秒）
+  sa.bat w Edwin --no-launch         # 切成功也不启动桌面端
+  sa.bat w Edwin --quiet             # 只出错才输出（给其它程序调用）
+  sa.bat w Edwin --json              # 输出机器可读结果
+  sa.bat w Edwin --dry-run           # 只演练，不写文件
 
 退出码：0 成功；1 一般错误；2 找不到账号；3 token 过期且续期失败；
 4 写入校验失败；5 桌面端正在运行且未同意关闭（或等待超时）
@@ -1424,7 +1424,7 @@ def print_list(as_json: bool) -> int:
               if not r["balance"]["live"] and r["balance"]["reason"]]
     if failed:
         print("余额读取失败：" + "；".join(f"{n}（{why}）" for n, why in failed))
-    print("\n切换：main.bat w <序号|账号名>，或直接运行 main.bat 交互选择")
+    print("\n切换：sa.bat w <序号|账号名>，或直接运行 sa.bat 交互选择")
     return 0
 
 
@@ -1514,7 +1514,7 @@ def ask_account() -> str:
     """不带参数运行时：列账号 + 让用户敲序号/账号名"""
     print_list(as_json=False)
     if not (sys.stdin and sys.stdin.isatty()):
-        print("非交互环境，请直接带上账号：main.bat w <序号|账号名|uid 前缀>")
+        print("非交互环境，请直接带上账号：sa.bat w <序号|账号名|uid 前缀>")
         return ""
     try:
         sel = input("输入要切换的序号 / 账号名（直接回车返回上一层）：").strip()
@@ -1528,7 +1528,7 @@ def main() -> int:
     global QUIET, NO_BALANCE
 
     parser = argparse.ArgumentParser(
-        prog="main.bat w",
+        prog="sa.bat w",
         description="切换 WorkBuddy 的当前登录账号",
         add_help=True,
     )

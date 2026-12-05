@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""main.bat 双击（无参数）时的中文产品菜单入口。
+"""sa.bat 双击（无参数）时的中文产品菜单入口。
 
-main.bat 本体必须保持纯 ASCII（cmd 在 chcp 65001 下会按字节偏移重读 .bat，
+sa.bat 本体必须保持纯 ASCII（cmd 在 chcp 65001 下会按字节偏移重读 .bat，
 非 ASCII 字符会导致后续命令错乱），所以产品菜单和中文提示都放在这里。
 
 流程：显示产品菜单 → 选 WorkBuddy / Trae → 转交对应 switch_account.py 的

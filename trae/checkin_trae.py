@@ -172,8 +172,7 @@ REFRESH_THRESHOLD_DAYS = 6
 REFRESH_URGENT_DAYS = 3
 REFRESH_MAX_PER_RUN = 2
 # 凭证提醒阈值不再单独定义：统一在 cred_common.PRODUCTS["trae"]["warn_days"]（= 6，与续期窗口
-# 同一把尺子）。两边一旦不一致，就会出现「续期还没试过、邮件先催你登录」的自相矛盾提示，
-# tests/test_cred_days.py 会直接报错。
+# 同一把尺子）。两边一旦不一致，就会出现「续期还没试过、邮件先催你登录」的自相矛盾提示。
 
 # 服务端判定「续期凭证已失效」的错误码（客户端 uN 列表同款）：只能重新登录
 REFRESH_INVALID_CODES = {"20101", "20125", "20126", "20315", "20324", "20401", "20403"}
