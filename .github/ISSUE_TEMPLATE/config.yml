@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 先看常见问题
+    url: https://github.com/edrin09/checkin#常见问题
+    about: 日志为空、9074 限流、余额不更新、接口变更等，README 里已有说明
+  - name: 使用前请阅读边界
+    url: https://github.com/edrin09/checkin#能做什么--不能做什么
+    about: 本项目不做账号注册、批量建号、商业代签，也不承诺接口永久可用
