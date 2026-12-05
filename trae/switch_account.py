@@ -61,8 +61,15 @@ BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 import checkin_trae as ct
 
+# 剩余天数与凭证提醒统一走仓库根目录的 cred_common（签到脚本、汇总邮件同一口径）
+sys.path.insert(0, str(BASE_DIR.parent))
+import cred_common as cred
+
 QUIET = False
 NO_BALANCE = False          # --no-balance：只看 accounts.json 里的缓存余额，不联网
+
+# 登录态剩余天数低于该值就在状态列标出来（与签到脚本的续期阈值一致，取自统一口径配置）
+CRED_WARN_DAYS = cred.product_rule("trae")["warn_days"]
 LAUNCHED = []               # 本次运行实际启动的客户端（交互循环据此收工）
 
 CLIENT_EXE_ENV = "TRAE_APP_EXECUTABLE"    # 手动指定客户端 exe 的环境变量
@@ -706,6 +713,49 @@ def do_switch(selector: str, opts) -> int:
 
 # ---- 列表 / 交互式选择 ----
 
+def _disp_width(text: str) -> int:
+    """终端显示宽度（中文占两格）"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def cred_state(rec: dict) -> str:
+    """状态列文案：需重新登录 / 已过期 / 可用 / 未知
+
+    只看 expiresAt 会把「续期凭证已废」的账号显示成「可用」，切过去就是一路 401；
+    所以 renewDead（续期凭证已废）优先，其次才看到期时间。
+    还剩几天单独放「剩余」列（left_text），状态列只留结论，便于对齐。
+    """
+    if rec.get("renewDead"):
+        return "需重新登录"
+    exp = rec.get("expiresAt") or 0
+    if not exp:
+        return "未知"
+    if exp <= now_ms():
+        return "已过期"
+    return "可用"
+
+
+def days_left(rec: dict):
+    """账号真正失效前的剩余天数（float）：按续期凭证（refresh token）到期算。
+
+    access token 到期后脚本会自动用 refresh token 续期，不算失效；续期凭证到期
+    才是「续也续不了、必须重新登录」的时间点。口径统一在 cred_common，
+    与签到脚本的「登录态」列、汇总邮件的凭证提醒完全一致。
+    """
+    return cred.cred_days_left(rec)
+
+
+def left_text(rec: dict) -> str:
+    """剩余有效期文案：172 天 / 5 小时 / 已过期 / —（需重新登录或没有凭证）
+
+    以前只在剩余 ≤CRED_WARN_DAYS 天时把天数写进状态列，其余一律「可用」，
+    扫列表看不出谁快到期；现在每个账号都给一个剩余值。
+    """
+    if rec.get("renewDead"):
+        return "—"
+    return cred.cred_remaining_text(rec)
+
+
 def print_list(as_json: bool) -> int:
     store = load_store()
     accounts = sorted(store.get("accounts", {}).values(), key=label)
@@ -725,8 +775,11 @@ def print_list(as_json: bool) -> int:
             "index": idx,
             "userId": str(rec["userId"]),
             "username": label(rec),
-            "state": "可用" if exp and exp > now_ms() else "已过期",
+            "state": cred_state(rec),
+            "leftText": left_text(rec),
+            "daysLeft": days_left(rec),
             "expiresAt": exp,
+            "credExpiresAt": rec.get("refreshExpiresAt") or exp,
             "activeIn": [n for n, (uid, _) in active.items() if uid == str(rec["userId"])],
             "balance": {"left": bal.get("left"), "total": bal.get("total"),
                         "used": bal.get("used"), "updatedAt": bal.get("updatedAt"),
@@ -749,15 +802,30 @@ def print_list(as_json: bool) -> int:
     else:
         print("未检测到带登录态的 Trae 客户端")
     print()
-    print("  " + pad_display("序号", 4) + "  " + pad_display("用户名", 12)
-          + "  " + pad_display("余额", 10) + "  " + pad_display("状态", 6))
+    # 状态列按最长文案放宽，否则「需重新登录」会把后面的 ← 当前 挤歪
+    state_w = max(6, max((_disp_width(r["state"]) for r in rows), default=0))
+    print(("  " + pad_display("序号", 4) + "  " + pad_display("用户名", 12)
+          + "  " + pad_display("余额", 10) + "  " + pad_display("剩余", 8)
+          + "  " + pad_display("状态", state_w)).rstrip())
     for row in rows:
         mark = f"← {', '.join(row['activeIn'])}" if row["activeIn"] else ""
         suffix = f"  {mark}" if mark else ""
         print(("  " + pad_display(str(row["index"]), 4) + "  "
                + pad_display(row["username"], 12) + "  "
                + pad_display(fmt_num(row["balance"]["left"]), 10) + "  "
-               + pad_display(row["state"], 6) + suffix).rstrip())
+               + pad_display(row["leftText"], 8) + "  "
+               + pad_display(row["state"], state_w) + suffix).rstrip())
+
+    dead = [r["username"] for r in rows if r["state"] == "需重新登录"]
+    if dead:
+        print("凭证需重新登录：" + "、".join(dead)
+              + "（续期凭证已废，切过去只会报 401，请先在客户端登录一次）")
+    soon = [(r["username"], r["leftText"], r["credExpiresAt"]) for r in rows
+            if r["state"] == "可用" and (r["daysLeft"] or 0) > 0
+            and int(r["daysLeft"]) <= CRED_WARN_DAYS]
+    if soon:
+        print("凭证即将到期：" + "、".join(f"{n}（剩 {t}，{fmt_ts(e)} 到期）" for n, t, e in soon)
+              + "，到期后脚本换不回来，登录一次即可重置有效期")
 
     failed = [(r["username"], r["balance"]["reason"]) for r in rows
               if not r["balance"]["live"] and r["balance"]["reason"]]

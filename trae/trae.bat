@@ -1,23 +1,26 @@
 @echo off
-rem Trae 多账号签到 / 命令行登录入口
-rem 优先使用计划任务同一个解释器，找不到就退回 PATH 里的 python
+rem Trae multi-account check-in / command-line login entry.
+rem Uses the same interpreter as the scheduled task; falls back to python on PATH.
 rem
-rem 用法：
-rem   trae.bat                每日签到（随机延时；签到前自动滚动续期）
-rem   trae.bat --login        命令行加账号（打开浏览器登录，写入 accounts.json）
-rem   trae.bat --login --timeout 1800  同上，但给 30 分钟登录时间（默认 5 分钟）
-rem   trae.bat --refresh      只做滚动续期（按计划给快到期的账号换新 token）
-rem   trae.bat --refresh 账号  强制续期指定账号
-rem   trae.bat --refresh --dry-run  只看续期计划，不发请求
-rem   trae.bat --no-delay     立即签到（验证 / 补签）
-rem   trae.bat --no-renew     本次签到前不自动续期（排查用）
-rem   trae.bat --list         查看已捕获账号
-rem   trae.bat --watch 15     监听 15 分钟，自动捕获期间登录 / 切换的账号
-rem   trae.bat --status-only  只查状态，不领取
+rem Usage:
+rem   trae.bat                          daily check-in (random delay, renew first)
+rem   trae.bat --login                  add account via browser login
+rem   trae.bat --login --timeout 1800    same, 30 min login window (default 5 min)
+rem   trae.bat --refresh                rolling renew of near-expiry tokens only
+rem   trae.bat --refresh <account>      force renew one account
+rem   trae.bat --refresh --dry-run      show the renew plan, send nothing
+rem   trae.bat --no-delay               check in immediately (verify / manual)
+rem   trae.bat --no-renew               skip auto renew before check-in
+rem   trae.bat --list                   list captured accounts
+rem   trae.bat --watch 15               watch 15 minutes, capture new logins
+rem   trae.bat --status-only            query status only, claim nothing
 rem
-rem PowerShell 里运行建议写成 .\trae.bat
-rem
-set "PY=C:\uv\py3.14.8\Scripts\python.exe"
+rem ASCII-only on purpose: cmd re-reads a .bat by byte offset, so comments with
+rem multi-byte characters make it resume mid-line and run the tail as a command.
+rem Chinese prompts live in switch.py and the Python scripts.
+chcp 65001 >nul
+set PYTHONUTF8=1
+set "PY=C:/uv/py3.14.8/Scripts/python.exe"
 if not exist "%PY%" set "PY=python"
 "%PY%" "%~dp0checkin_trae.py" %*
 exit /b %errorlevel%

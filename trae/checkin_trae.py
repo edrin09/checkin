@@ -65,6 +65,13 @@ from Crypto.PublicKey import ECC
 from Crypto.Signature import DSS
 from Crypto.Util.Padding import unpad
 
+# 登录态剩余天数 / 凭证提醒统一走仓库根目录的 cred_common（切换脚本、汇总邮件同一口径），
+# 脚本在 trae/ 子目录里跑，sys.path 里没有父目录，这里补一下
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+import cred_common as cred          # noqa: E402  （必须在 sys.path 调整之后导入）
+
 # ---- 配置 ----
 AUTH_KEY = "iCubeAuthInfo://icube.cloudide"
 
@@ -164,6 +171,9 @@ WATCH_INTERVAL = 5
 REFRESH_THRESHOLD_DAYS = 6
 REFRESH_URGENT_DAYS = 3
 REFRESH_MAX_PER_RUN = 2
+# 凭证提醒阈值不再单独定义：统一在 cred_common.PRODUCTS["trae"]["warn_days"]（= 6，与续期窗口
+# 同一把尺子）。两边一旦不一致，就会出现「续期还没试过、邮件先催你登录」的自相矛盾提示，
+# tests/test_cred_days.py 会直接报错。
 
 # 服务端判定「续期凭证已失效」的错误码（客户端 uN 列表同款）：只能重新登录
 REFRESH_INVALID_CODES = {"20101", "20125", "20126", "20315", "20324", "20401", "20403"}
@@ -372,27 +382,76 @@ def fmt_credits(value) -> str:
     return f"{v:.0f}" if abs(v - round(v)) < 0.005 else f"{v:.2f}"
 
 
+def balance_stale(rec: dict):
+    """余额读数是不是今天读的：返回 None 表示今日读数，否则返回要展示的日期标记。
+
+    余额只在读到的那一刻有效。今天读取失败的账号会一直沿用上次的值，
+    不加标记就会被当成「今日余额」——和「读取成功」的账号混在一起看不出问题。"""
+    bal = rec.get("balance") or {}
+    if bal.get("left") is None:
+        return None
+    ts = bal.get("updatedAt")
+    if not ts:
+        return "历史读数"
+    try:
+        day = datetime.fromtimestamp(int(ts) / 1000)
+    except (TypeError, ValueError, OSError):
+        return "历史读数"
+    if day.strftime("%Y-%m-%d") == datetime.now().strftime("%Y-%m-%d"):
+        return None
+    return f"{day:%m-%d} 读数"
+
+
 def balance_cell(rec: dict) -> str:
-    """余额列：剩余 / 总额；还没读到过余额时显示 —"""
+    """余额列：剩余 / 总额；非今日读数会带上日期标记，没读到过显示 —"""
     bal = rec.get("balance") or {}
     left, total = bal.get("left"), bal.get("total")
     if left is None:
         return "—"
-    if not total:
-        return fmt_credits(left)
-    return f"{fmt_credits(left)} / {fmt_credits(total)}"
+    text = fmt_credits(left) if not total else f"{fmt_credits(left)} / {fmt_credits(total)}"
+    stale = balance_stale(rec)
+    return f"{text}（{stale}）" if stale else text
 
 
 def auth_cell(rec: dict) -> str:
-    """登录态列：剩余天数，3 天内打 ⚠️，已过期打 ❌"""
-    if not (rec.get("expiresAt") or 0):
+    """登录态列：剩余天数（按续期凭证到期算，与邮件提醒同一口径），3 天内打 ⚠️，已过期打 ❌"""
+    d = cred.cred_days_left(rec)
+    if d is None:                     # 连 access token 到期时间都没有
         return "—"
-    d = days_left(rec)
     if d < 0:
         return "❌ 已过期"
+    text = cred.cred_days_text(d)
     if d <= REFRESH_URGENT_DAYS:
-        return f"⚠️ 剩 {d:.0f} 天"
-    return f"{d:.0f} 天"
+        return f"⚠️ 剩 {text}"
+    return text
+
+
+def refresh_days_left(rec: dict):
+    """续期凭证还剩几天；没有该字段返回 None（负数=已过期）
+
+    保留它是为了排续期计划时单独看「续期凭证」这一条；对外展示和提醒一律用
+    cred_common，避免同一个「剩余天数」出现两套算法。
+    """
+    v = int(rec.get("refreshExpiresAt") or 0)
+    if not v:
+        return None
+    return (v - now_ms()) / 86_400_000.0
+
+
+def cred_alert(rec: dict) -> tuple:
+    """凭证健康度：(级别, 文案)。0=正常 1=即将到期 2=需重新登录
+
+    到期或被服务端作废后，脚本都换不回来，只能人工在客户端登录一次，
+    所以要在临近到期时就写进 accounts.md，而不是等接口报错。
+    判断口径统一在 cred_common：与汇总邮件、切换脚本的「剩余」列同一个数据源和阈值。
+    """
+    return cred.cred_alert(rec, "trae")
+
+
+def cred_alerts(store: dict) -> list:
+    """返回 [(账号名, 级别, 文案)]，需人工处理的排前面"""
+    return cred.cred_alerts((store.get("accounts") or {}).values(), "trae",
+                            label=account_label)
 
 
 def render_accounts_md(store: dict) -> None:
@@ -406,7 +465,8 @@ def render_accounts_md(store: dict) -> None:
         "| 账号 | userId | 今日签到 | 今日积分 | 积分余额（剩余/总额） | 登录态 |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
-    total, done, left_sum, balance_known = 0, 0, 0.0, 0
+    total, done, left_sum = 0, 0, 0.0
+    fresh, stale_names = 0, []
     for rec in accounts:
         checked, credit = status_row(rec)
         if checked:
@@ -416,7 +476,11 @@ def render_accounts_md(store: dict) -> None:
         bal = rec.get("balance") or {}
         if bal.get("left") is not None:
             left_sum += float(bal["left"])
-            balance_known += 1
+            # 合计里混着旧读数：要单独点出来，否则「余额合计」会被当真
+            if balance_stale(rec) is None:
+                fresh += 1
+            else:
+                stale_names.append(account_label(rec))
         lines.append(
             "| {name} | `{uid}` | {checked} | {credit} | {balance} | {auth} |".format(
                 name=account_label(rec),
@@ -427,21 +491,55 @@ def render_accounts_md(store: dict) -> None:
                 auth=auth_cell(rec),
             )
         )
-    lines += [
-        "",
-        f"今日已签到 **{done}/{len(accounts)}** 个账号，今日获得 **{fmt_credits(total)}** 积分。",
-        f"账号积分余额合计 **{fmt_credits(left_sum)}**"
-        f"（{balance_known}/{len(accounts)} 个账号读取成功）。",
-    ]
+    lines.append("")
+    lines.append(f"今日已签到 **{done}/{len(accounts)}** 个账号，"
+                 f"今日获得 **{fmt_credits(total)}** 积分。")
+    summary = (f"账号积分余额合计 **{fmt_credits(left_sum)}**"
+               f"（今日读数 {fresh}/{len(accounts)} 个账号")
+    if stale_names:
+        summary += f"；{'、'.join(stale_names)} 今日未读到余额，沿用上次读数"
+    summary += "）。"
+    lines.append(summary)
+    if stale_names:
+        lines.append("")
+        lines.append(f"> 余额列带「（… 读数）」标记的账号表示今日未读到余额，显示的是上次成功读数，"
+                     f"不代表当前余额：{'、'.join(stale_names)}。")
+        lines.append("")     # 空行隔开，否则下一行会被当成引用块的续行
     if accounts:
-        soon = min(accounts, key=days_left)
-        d = days_left(soon)
+        # 「最近到期」按真正失效点（续期凭证）算，与上面「登录态」列同一口径；
+        # access token 的到期时间只用来排续期计划，不代表登录态快没了
+        soon = min(accounts, key=lambda r: (cred.cred_days_left(r) is None,
+                                            cred.cred_days_left(r) or 0))
+        d = cred.cred_days_left(soon)
         lines.append(
-            f"最近到期：**{account_label(soon)}**"
-            f"（{'已过期' if d < 0 else f'{d:.1f} 天后'}，{fmt_ts(soon.get('expiresAt'))}）。"
-            f"滚动续期规则：剩余不足 {REFRESH_THRESHOLD_DAYS} 天自动续，"
+            f"登录态最近到期：**{account_label(soon)}**"
+            f"（{cred.cred_days_text(d)}，{cred.cred_expire_text(soon)}）"
+            f"——续期凭证到期后脚本换不回来，需人工在客户端登录一次。"
+        )
+        lines.append(
+            f"访问 token 滚动续期：剩余不足 {REFRESH_THRESHOLD_DAYS} 天自动续，"
             f"≤ {REFRESH_URGENT_DAYS} 天优先，单次最多 {REFRESH_MAX_PER_RUN} 个。"
         )
+    lines.append("")
+    # 凭证提醒：到期/作废后脚本无法自愈，必须人工在客户端登录一次，所以要写进文档
+    alerts = cred_alerts(store)
+    if lines and lines[-1] != "":
+        lines.append("")
+    lines.append("## 凭证提醒")
+    lines.append("")
+    if alerts:
+        for name, level, msg in alerts:
+            tag = "必须处理" if level >= 2 else "建议处理"
+            body = f"[{tag}] {name}：{msg}"
+            lines.append(f"- **{body}**" if level >= 2 else f"- {body}")
+    else:
+        # 「凭证正常」也要给个具体数字，口径同「登录态」列（续期凭证到期），
+        # 这样文档里的天数与邮件里的天数永远对得上
+        soonest = [d for d in (cred.cred_days_left(r) for r in accounts) if d is not None]
+        if soonest:
+            lines.append(f"全部账号凭证正常，最近到期的一个还有 {cred.cred_days_text(min(soonest))}。")
+        else:
+            lines.append("全部账号凭证正常。")
     lines.append("")
     tmp = ACCOUNTS_MD.parent / "accounts.md.tmp"
     tmp.write_text("\n".join(lines), encoding="utf-8")
@@ -817,7 +915,11 @@ _DEVICE_CTX = {}          # 续期用的设备身份，一次运行只解析一�
 
 
 def days_left(rec: dict) -> float:
-    """登录态还剩几天（负数=已过期；没有到期时间返回极大值，不参与抢修）"""
+    """access token 还剩几天（负数=已过期；没有到期时间返回极大值，不参与抢修）
+
+    只用于排续期计划：续期必须在 access token 到期前跑，所以这里必须看 access token。
+    展示给用户的「登录态剩余」不是这个数（那是续期凭证到期，见 cred_common）。
+    """
     exp = rec.get("expiresAt") or 0
     if not exp:
         return 1e9
@@ -1105,9 +1207,26 @@ def fetch_balance(rec: dict):
                           json={"require_usage": True,
                                 "req_source": rec.get("reqSource") or DEFAULT_REQ_SOURCE},
                           timeout=30)
-        data = r.json()
     except Exception as e:
         log(f"[{name}] 查询积分余额失败：{type(e).__name__}")
+        return None
+
+    # 鉴权层被拒（401/403）必须报状态码：只报 JSONDecodeError 会把「登录态失效」
+    # 混成「接口异常」，排查时看不出是凭证问题还是服务端故障
+    if r.status_code in (401, 403):
+        log(f"[{name}] 查询积分余额失败：HTTP {r.status_code}（鉴权失败，登录态可能已失效）")
+        return None
+
+    try:
+        data = r.json()
+    except ValueError:
+        snippet = " ".join((r.text or "").split())[:60]
+        log(f"[{name}] 查询积分余额失败：HTTP {r.status_code}"
+            + (f"，返回非 JSON：{snippet}" if snippet else "，返回空响应"))
+        return None
+
+    if not isinstance(data, dict):
+        log(f"[{name}] 查询积分余额失败：HTTP {r.status_code}，返回结构不是对象")
         return None
 
     summary = data.get("usage_summary") or {}
@@ -1311,17 +1430,21 @@ def print_overview(store: dict) -> None:
     if not accounts:
         log("  （空）")
     for rec in sorted(accounts.values(), key=account_label):
-        d = days_left(rec)
-        if not (rec.get("expiresAt") or 0):
+        # 状态里的「剩余」= 续期凭证到期（真正失效点），与列表 / 文档 / 邮件同一口径；
+        # access token 到期时间单独标出来，它只是「下次续期的时间」
+        d = cred.cred_days_left(rec)
+        if rec.get("renewDead"):
+            state = "需重新登录"
+        elif d is None:
             state = "到期时间未知"
         elif d < 0:
-            state = f"已过期 {abs(d):.1f} 天"
+            state = f"已过期 {cred.cred_days_text(d)}"
         else:
-            state = f"可用，剩余 {d:.1f} 天"
+            state = f"可用，剩余 {cred.cred_days_text(d)}"
         extra = f"  上次续期失败={rec['renewError']}" if rec.get("renewError") else ""
         log(f"  - {account_label(rec)}  userId={rec.get('userId')}  状态={state}  "
-            f"token 到期={fmt_ts(rec.get('expiresAt'))}  "
-            f"续期凭证到期={fmt_ts(rec.get('refreshExpiresAt'))}  "
+            f"登录态到期={cred.cred_expire_text(rec)}  "
+            f"access token 到期={fmt_ts(rec.get('expiresAt'))}  "
             f"区域={rec.get('region')}  来源={Path(rec.get('source', '')).stem or '—'}{extra}")
 
 

@@ -46,6 +46,10 @@ BASE_DIR = Path(__file__).parent
 LOG_FILE = BASE_DIR / "checkin.log"          # 与两个签到脚本共用一份日志
 LOG_TAG = "Mail"                             # 本脚本的日志前缀
 
+# 登录态剩余天数 / 凭证提醒：与两个签到脚本、两个切换脚本共用同一套口径
+sys.path.insert(0, str(BASE_DIR))
+import cred_common as cred                   # noqa: E402  （必须在 sys.path 调整之后导入）
+
 ENV_FILE = BASE_DIR / ".env"
 PREVIEW_FILE = BASE_DIR / "mail_preview.html"
 HISTORY_KEEP_DAYS = 60                        # 每个账号最多留 60 天快照
@@ -422,16 +426,22 @@ FAIL_NOISE = (
     "查询签到状态失败（继续尝试领取）", "签到失败，尝试续期登录态后重试",
     "自动续期失败", "余额暂未入账", "重读后余额仍未到账", "查询积分余额失败",
     "当前积分余额", "客户端登录态落后于账号库", "没有需要续期的账号",
+    "凭证提醒",        # 提醒是预警，不是失败原因，别混进「未签到成功原因」
 )
+
+# 鉴权被拒（网关 401/403、续期凭证被撤销、invalid_grant）：结论是「需要重新登录」。
+# 这类行哪怕长得像中间态（上面 FAIL_NOISE 里的「查询积分余额失败」「自动续期失败」），
+# 也必须参与归因，否则整个账号会被归成「签到接口返回失败」，看起来像接口故障
+AUTH_FAIL_RE = re.compile(r"HTTP\s*40[13]|invalid_grant|refresh token revoked|鉴权失败")
 
 # (匹配式, 归一化文案)：文案固定，同一原因的多个账号才能合并成一行
 FAIL_RULES = [
     (r"已重试\s*\d+\s*次仍被限流\s*9074|仍被限流\s*9074",
      "服务端限流（9074 当前参与用户太多），重试后仍未成功"),
-    (r"accessToken\s*已于.*过期|登录态已过期",
-     "登录态已过期，需要重新登录"),
-    (r"续期凭证已失效|需要重新登录",
-     "续期凭证已失效，需要重新登录"),
+    # 登录态类失败统一成一句：过期、凭证被撤销、网关 401 都只能靠重新登录解决
+    (r"accessToken\s*已于.*过期|登录态已过期|登录态需要重新登录|续期凭证已失效|需要重新登录"
+     r"|HTTP\s*40[13]|invalid_grant|refresh token revoked|鉴权失败",
+     "登录态已失效，需要重新登录"),
     (r"\(API\)\s*签到失败|领取积分失败|签到请求失败",
      "签到接口返回失败"),
     (r"剩余时间不足以再重试",
@@ -509,7 +519,8 @@ def collect_failures(log_text: str, all_rows: list, runs: dict) -> list:
             g["names"].append(name)
 
     for _date, tag, who, msg in parsed:
-        if any(n in msg for n in FAIL_NOISE):
+        # 鉴权失败的行不按中间态过滤：它就是「没签上」的最终原因
+        if not AUTH_FAIL_RE.search(msg) and any(n in msg for n in FAIL_NOISE):
             continue
         hit = None
         for i, (pat, reason) in enumerate(FAIL_RULES):
@@ -549,6 +560,99 @@ def collect_failures(log_text: str, all_rows: list, runs: dict) -> list:
     return items[:MAX_FAILURE_LINES]
 
 
+def collect_cred_alerts(products: list) -> list:
+    """找出「快到期 / 已作废」的登录态。
+
+    这与失败原因是两件事：账号今天可能签到成功，但它的登录态只剩几天，或者续期凭证
+    已被服务端作废。到期后脚本换不回来，只能人工在客户端重新登录一次，所以要提前提醒。
+    返回 [{product, name, level, text}]，level 2 = 必须处理（已作废），1 = 建议处理。
+
+    判断一律交给 cred_common.cred_alert()：数据源（续期凭证到期）、取整、阈值、文案
+    与签到脚本写进 accounts.md 的那句话完全相同，避免「文档说 172 天、邮件说 6 天」。
+    """
+    out = []
+    for product in products:
+        store = read_json(product["store"])
+        for rec in (store.get("accounts") or {}).values():
+            if product["key"] == "wb":
+                name = rec.get("nickname") or (rec.get("uid") or "")[:8] or "?"
+            else:
+                name = rec.get("username") or rec.get("userId") or "?"
+            level, text = cred.cred_alert(rec, product["key"])
+            if level:
+                out.append({"product": product["name"], "name": name,
+                            "level": level, "text": text})
+    return sorted(out, key=lambda x: (-x["level"], x["product"], x["name"]))
+
+
+def cred_next_expiry(products: list):
+    """全库最近到期的一个登录态 → (产品名, 账号名, 剩余天数, 到期时间)；没有凭证返回 None
+
+    只用于「一切正常」时的报平安：给个具体天数，邮件里的数字就能和 accounts.md 对上。
+    """
+    best = None
+    for product in products:
+        store = read_json(product["store"])
+        for rec in (store.get("accounts") or {}).values():
+            days = cred.cred_days_left(rec)
+            if days is None:
+                continue
+            if product["key"] == "wb":
+                name = rec.get("nickname") or (rec.get("uid") or "")[:8] or "?"
+            else:
+                name = rec.get("username") or rec.get("userId") or "?"
+            if best is None or days < best[2]:
+                best = (product["name"], name, days, cred.cred_expire_text(rec))
+    return best
+
+
+def cred_lines(alerts: list, next_expiry=None) -> list:
+    """纯文本版登录态区块：有提醒就逐条列，全部正常就给一句带天数的结论
+
+    两种形态用的是同一套数字（cred_common），所以邮件里的天数和 accounts.md 里的
+    「登录态」列永远相等——以前只在快到期时才输出，正常时什么都不说，出问题时才发现
+    两处对不上。
+    """
+    if not alerts:
+        if not next_expiry:
+            return ["", "登录态：全部正常。"]
+        product, name, days, expire_at = next_expiry
+        return ["", f"登录态：全部正常，最近到期 {product} {name} "
+                    f"{cred.cred_days_text(days)}（{expire_at} 到期）。"]
+    lines = ["", "登录态提醒（到期后脚本无法自愈，需人工在客户端登录一次）："]
+    for item in alerts:
+        tag = "必须处理" if item["level"] >= 2 else "建议处理"
+        lines.append(f"  [{tag}] {item['product']} {item['name']}：{item['text']}")
+    return lines
+
+
+def cred_html(alerts: list, next_expiry=None) -> str:
+    """HTML 版登录态卡片：有提醒时黄色告警，全部正常时一行浅灰说明"""
+    esc = html.escape
+    if not alerts:
+        if not next_expiry:
+            return ('<p style="margin:10px 0 0;font-size:11px;line-height:17px;color:#9ca3af">'
+                    '登录态：全部正常</p>')
+        product, name, days, expire_at = next_expiry
+        return ('<p style="margin:10px 0 0;font-size:11px;line-height:17px;color:#9ca3af">'
+                f'登录态：全部正常，最近到期 {esc(str(product))} {esc(str(name))} '
+                f'{esc(cred.cred_days_text(days))}（{esc(expire_at)} 到期）</p>')
+    items = ""
+    for item in alerts:
+        bad = item["level"] >= 2
+        color = "#b91c1c" if bad else "#b45309"
+        tag = "必须处理" if bad else "建议处理"
+        items += (f'<li style="margin:0 0 3px;line-height:18px">'
+                  f'<b style="color:{color}">[{tag}]</b> '
+                  f'{esc(item["product"])} {esc(item["name"])}：{esc(item["text"])}</li>')
+    return (f'<div style="margin:14px 0 0;padding:10px 12px;background:#fffbeb;'
+            f'border:1px solid #fde68a;border-radius:6px">'
+            f'<div style="margin:0 0 6px;font-size:12px;font-weight:600;color:#92400e">'
+            f'登录态提醒（到期后脚本无法自愈，需人工在客户端登录一次）</div>'
+            f'<ul style="margin:0;padding-left:18px;font-size:11px;line-height:18px;color:#78350f">'
+            f'{items}</ul></div>')
+
+
 def failure_lines(failures: list) -> list:
     """纯文本版底部区块；没有失败时返回空列表"""
     if not failures:
@@ -580,7 +684,8 @@ def failure_html(failures: list) -> str:
             f'{"".join(items)}</ul></div>')
 
 
-def render_text(groups: list, runs: dict, failures: list) -> str:
+def render_text(groups: list, runs: dict, failures: list, alerts: list = None,
+                next_expiry=None) -> str:
     """纯文本版（不支持 HTML 的客户端看这个）"""
     all_rows = [r for _, rows in groups for r in rows]
     lines = [
@@ -617,6 +722,7 @@ def render_text(groups: list, runs: dict, failures: list) -> str:
             bad = str(info["code"]) != "0"
             lines.append(f"  {name} 退出码 {info['code']}，用时 {fmt_duration(info['seconds'])}"
                          + ("  ← 异常，原因见邮件末尾汇总" if bad else ""))
+    lines += cred_lines(alerts or [], next_expiry)   # 登录态：签到成功也要看
     lines += failure_lines(failures)      # 最下面：未签到成功的原因
     return "\n".join(lines) + "\n"
 
@@ -663,7 +769,8 @@ def balance_cells(row: dict) -> tuple:
     return prev_html, today_html
 
 
-def render_html(groups: list, runs: dict, failures: list) -> str:
+def render_html(groups: list, runs: dict, failures: list, alerts: list = None,
+                next_expiry=None) -> str:
     """HTML 版邮件：手机 / 电脑都能看。
 
     手机端的坑与对策：
@@ -742,6 +849,7 @@ def render_html(groups: list, runs: dict, failures: list) -> str:
         note += (f'<p style="margin:10px 0 0;font-size:12px;line-height:19px;'
                  f'color:{"#b91c1c" if bad_any else "#8b95a5"}">本轮执行：{items}</p>')
 
+    note += cred_html(alerts or [], next_expiry)   # 登录态：签到成功也要看
     note += failure_html(failures)        # 最下面：未签到成功的原因
 
     return f"""<div style="max-width:560px;margin:0 auto;padding:2px;font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;color:#1f2937">
@@ -873,10 +981,18 @@ def main() -> int:
     # 发信后日志会被清空，失败原因必须在这之前从日志里取出来，直接写进邮件
     log_text = read_log_text()
     failures = collect_failures(log_text, all_rows, runs)
+    # 凭证提醒只看 accounts.json 的现状：与「今天有没有签到成功」无关
+    alerts_all = collect_cred_alerts([p for p in targets])
+    # 已经挂在「未签到成功原因」里的账号不再在提醒里重复一遍（同一件事说两次反而看不清）
+    fail_names = {n for item in failures for n in item["names"]}
+    alerts = [a for a in alerts_all
+              if a["level"] < 2 or f"{a['product']} {a['name']}" not in fail_names]
+    # 一条提醒都没有时才报平安；否则「全部正常」会和上面的告警自相矛盾
+    next_expiry = None if alerts_all else cred_next_expiry(targets)
 
     subject = build_subject(groups)
-    text = render_text(groups, runs, failures)
-    html_body = render_html(groups, runs, failures)
+    text = render_text(groups, runs, failures, alerts, next_expiry)
+    html_body = render_html(groups, runs, failures, alerts, next_expiry)
 
     if dry_run:
         PREVIEW_FILE.write_text(html_body, encoding="utf-8")

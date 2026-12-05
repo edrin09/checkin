@@ -93,8 +93,15 @@ except Exception as exc:                                # 只拷了 switch 脚�
 AUTH_DIR = (wb.AUTH_DIR if wb else
             Path(os.environ.get("LOCALAPPDATA", "")) / "CodeBuddyExtension" / "Data" / "Public" / "auth")
 
+# 剩余天数与凭证提醒统一走仓库根目录的 cred_common（签到脚本、汇总邮件同一口径）
+sys.path.insert(0, str(BASE_DIR.parent))
+import cred_common as cred
+
 QUIET = False
 NO_BALANCE = False          # --no-balance：只看 accounts.json 里的缓存余额，不联网
+
+# 登录态剩余天数低于该值就在状态列标出来（与签到脚本的续期阈值一致，取自统一口径配置）
+CRED_WARN_DAYS = cred.product_rule("wb")["warn_days"]
 LAUNCHED = []               # 本次运行实际启动的桌面端 exe（交互循环据此收工）
 
 
@@ -942,10 +949,11 @@ def launch_desktop(opts, switched: bool) -> str:
     if workbuddy_processes():
         log("WorkBuddy 桌面端已在运行，不重复启动")
         return ""
-    if desktop_file() is None:
-        log("没有桌面端登录态（未安装桌面端），跳过自动启动")
-        return ""
-    if not switched:
+    # 桌面端登录态文件（workbuddy-desktop.info）不存在 = 已登出（客户端更新或凭证过期后
+    # 会被客户端自己删掉并留下 .logged-out 标记），这时更该打开客户端让用户重新登录，
+    # 不能当成「未安装」跳过。只有「桌面端还登录着别的账号、本次又没切成目标账号」
+    # 才不启动，免得打开还是旧账号。
+    if not switched and desktop_file() is not None:
         log("桌面端登录态本次未切换，跳过自动启动（免得打开还是旧账号）")
         return ""
     exe = find_app_executable()
@@ -1173,6 +1181,14 @@ def do_switch(selector: str, opts) -> int:
         log(f"登录态目录不存在：{AUTH_DIR}")
         return 1
 
+    # 切走之前先把「当前登录的账号」存进仓库：马上要覆盖的那几个文件里，
+    # 可能装着用户刚登录的 token（只在文件里存在），不先抓住就永久丢失。
+    if wb is not None:
+        try:
+            wb.do_capture("（切换前自动保存当前登录）")
+        except Exception as exc:
+            log(f"切换前自动保存失败（不影响切换）：{type(exc).__name__}: {exc}")
+
     # 桌面端在跑就必须先关：它退出/刷新时会把内存里的旧登录态写回去
     procs = workbuddy_processes() if (desk and key is not None) else []
     if procs:
@@ -1292,6 +1308,49 @@ def do_switch(selector: str, opts) -> int:
 
 # ---- 列表 ----
 
+def _disp_width(text: str) -> int:
+    """终端显示宽度（中文占两格）"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def cred_state(rec: dict) -> str:
+    """状态列文案：需重新登录 / 已过期 / 可用 / 未知
+
+    只看 expiresAt 会把「续期凭证已被服务端作废」的账号显示成「可用」，
+    切过去就是一路 401；所以 needLogin 优先，其次才是到期时间。
+    还剩几天单独放「剩余」列（left_text），状态列只留结论，便于对齐。
+    """
+    if rec.get("needLogin"):
+        return "需重新登录"
+    exp = rec.get("expiresAt") or 0
+    if not exp:
+        return "未知"
+    if exp <= now_ms():
+        return "已过期"
+    return "可用"
+
+
+def days_left(rec: dict):
+    """账号真正失效前的剩余天数（float）：按续期凭证（refresh token）到期算。
+
+    access token 到期后脚本会自动用 refresh token 续期，不算失效；续期凭证到期
+    才是「续也续不了、必须重新登录」的时间点。口径统一在 cred_common，
+    与签到脚本的「登录剩余」列、汇总邮件的登录态提醒完全一致。
+    """
+    return cred.cred_days_left(rec)
+
+
+def left_text(rec: dict) -> str:
+    """剩余有效期文案：29 天 / 5 小时 / 已过期 / —（需重新登录或没有凭证）
+
+    以前只在剩余 ≤CRED_WARN_DAYS 天时把天数写进状态列，其余一律显示「可用」，
+    扫列表根本看不出谁快到期；现在每个账号都给一个剩余值。
+    """
+    if rec.get("needLogin"):
+        return "—"
+    return cred.cred_remaining_text(rec)
+
+
 def print_list(as_json: bool) -> int:
     store = load_store()
     accounts = sorted(store.get("accounts", {}).values(), key=label)
@@ -1303,7 +1362,7 @@ def print_list(as_json: bool) -> int:
     rows = []
     for idx, rec in enumerate(accounts, 1):
         exp = rec.get("expiresAt") or 0
-        state = "可用" if exp and exp > now_ms() else "已过期"
+        state = cred_state(rec)
         bal = rec.get("balance") or {}
         stat = status.get(rec["uid"]) or {}
         rows.append({
@@ -1311,7 +1370,10 @@ def print_list(as_json: bool) -> int:
             "uid": rec["uid"],
             "nickname": label(rec),
             "state": state,
+            "leftText": left_text(rec),
+            "daysLeft": days_left(rec),
             "expiresAt": exp,
+            "credExpiresAt": rec.get("refreshExpiresAt") or exp,
             "active": rec["uid"] == current_uid,
             "balance": {"left": bal.get("left"), "total": bal.get("total"),
                         "used": bal.get("used"), "updatedAt": bal.get("updatedAt"),
@@ -1333,15 +1395,30 @@ def print_list(as_json: bool) -> int:
     if not current and not desk:
         print("未检测到登录态")
     print()
-    print("  " + pad_display("序号", 4) + "  " + pad_display("用户名", 12)
-          + "  " + pad_display("余额", 10) + "  " + pad_display("状态", 6))
+    # 状态列按最长文案放宽，否则「需重新登录」会把后面的 ← 当前 挤歪
+    state_w = max(6, max((_disp_width(r["state"]) for r in rows), default=0))
+    print(("  " + pad_display("序号", 4) + "  " + pad_display("用户名", 12)
+          + "  " + pad_display("余额", 10) + "  " + pad_display("剩余", 8)
+          + "  " + pad_display("状态", state_w)).rstrip())
     for row in rows:
         mark = "← 当前" if row["active"] else ""
         suffix = f"  {mark}" if mark else ""
         print(("  " + pad_display(str(row["index"]), 4) + "  "
                + pad_display(row["nickname"], 12) + "  "
                + pad_display(fmt_num(row["balance"]["left"]), 10) + "  "
-               + pad_display(row["state"], 6) + suffix).rstrip())
+               + pad_display(row["leftText"], 8) + "  "
+               + pad_display(row["state"], state_w) + suffix).rstrip())
+
+    dead = [r["nickname"] for r in rows if r["state"] == "需重新登录"]
+    if dead:
+        print("凭证需重新登录：" + "、".join(dead)
+              + "（续期凭证已被服务端作废，切过去只会报 401，请先在客户端登录一次）")
+    soon = [(r["nickname"], r["leftText"], r["credExpiresAt"]) for r in rows
+            if r["state"] == "可用" and (r["daysLeft"] or 0) > 0
+            and int(r["daysLeft"]) <= CRED_WARN_DAYS]
+    if soon:
+        print("凭证即将到期：" + "、".join(f"{n}（剩 {t}，{fmt_ts(e)} 到期）" for n, t, e in soon)
+              + "，到期后脚本换不回来，登录一次即可重置有效期")
 
     failed = [(r["nickname"], r["balance"]["reason"]) for r in rows
               if not r["balance"]["live"] and r["balance"]["reason"]]
